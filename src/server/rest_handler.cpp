@@ -606,17 +606,107 @@ RestHandler::RestHandler(model_list& models, ModelDownloader& downloader, progra
         }
         if (!ensure_model_loaded(default_model_tag)) {
             header_print("Error", "Failed to load default model: " + default_model_tag);
+        } else {
+            finish_chat_request(flm::http_guard::default_keep_alive);
         }
     }
     else {
         this->current_model_tag = "model-faker";
     }
     this->prompt_cache = PromptCache();
+    chat_idle_worker = std::thread([this] { wait_for_chat_expiry(); });
 }
 
 ///@brief RestHandler destructor
-///@return the rest handler
-RestHandler::~RestHandler() = default;
+RestHandler::~RestHandler() {
+    {
+        std::lock_guard lock(loaded_model_status_mutex);
+        stop_chat_idle_worker = true;
+    }
+    chat_idle_cv.notify_one();
+    chat_idle_worker.join();
+}
+
+void RestHandler::set_chat_idle_deadline(std::optional<std::chrono::steady_clock::time_point> deadline) {
+    {
+        std::lock_guard lock(loaded_model_status_mutex);
+        chat_idle_deadline = deadline;
+    }
+    chat_idle_cv.notify_one();
+}
+
+void RestHandler::unload_chat_model() {
+    {
+        std::lock_guard lock(loaded_model_status_mutex);
+        loaded_model_status.reset();
+        chat_idle_deadline.reset();
+    }
+    chat_idle_cv.notify_one();
+    prompt_cache.reset();
+    auto_chat_engine.reset();
+    current_backend.clear();
+    current_requested_num_ctx.reset();
+}
+
+NPURequestCompletionGuard RestHandler::track_chat_request(std::chrono::milliseconds keep_alive) {
+    NPURequestCompletionGuard finish([this, keep_alive] { finish_chat_request(keep_alive); });
+    set_chat_idle_deadline(std::nullopt);
+    return finish;
+}
+
+void RestHandler::finish_chat_request(std::chrono::milliseconds keep_alive) {
+    if (keep_alive == std::chrono::milliseconds::zero()) {
+        unload_chat_model();
+    } else if (keep_alive.count() < 0) {
+        set_chat_idle_deadline(std::nullopt);
+    } else {
+        set_chat_idle_deadline(std::chrono::steady_clock::now() + keep_alive);
+    }
+}
+
+void RestHandler::wait_for_chat_expiry() {
+    std::unique_lock status_lock(loaded_model_status_mutex);
+    while (!stop_chat_idle_worker) {
+        if (!chat_idle_deadline) {
+            chat_idle_cv.wait(status_lock);
+            continue;
+        }
+        const auto deadline = *chat_idle_deadline;
+        if (chat_idle_cv.wait_until(status_lock, deadline) != std::cv_status::timeout)
+            continue;
+
+        // Match the request lock order and recheck after waiting for inference.
+        status_lock.unlock();
+        std::lock_guard engine_lock(engine_mutex);
+        status_lock.lock();
+        if (!stop_chat_idle_worker && chat_idle_deadline &&
+            *chat_idle_deadline <= std::chrono::steady_clock::now()) {
+            status_lock.unlock();
+            unload_chat_model();
+            status_lock.lock();
+        }
+    }
+}
+
+bool RestHandler::handle_unload_request(const json& request, std::chrono::milliseconds keep_alive,
+                                       const char* input, const std::function<void(const json&)>& send_response) {
+    if (keep_alive.count() != 0) return false;
+    const auto value = request.find(input);
+    if (value != request.end() &&
+        !(std::string_view(input) == "prompt" && value->is_string() && *value == "") &&
+        !(std::string_view(input) == "messages" && value->is_array() && value->empty()))
+        return false;
+
+    const auto model = request.value("model", current_model_tag);
+    if (!is_known_model(model)) {
+        send_response(UnknownModelResponse(model));
+        return true;
+    }
+    if (auto_chat_engine && supported_models.rectify_model_tag(model) == current_model_tag)
+        unload_chat_model();
+    send_response({{"model", model}, {"done", true}, {"done_reason", "unload"}});
+    return true;
+}
 
 ///@brief Ensure the model is loaded
 ///@param model_tag the model tag
@@ -680,16 +770,8 @@ bool RestHandler::ensure_model_loaded(const std::string& model_tag,
         // The device is owned by main() and shared with every engine, so it is
         // deliberately left alone; releasing the engine is what frees the
         // hardware context.
-        {
-            std::lock_guard lock(this->loaded_model_status_mutex);
-            this->loaded_model_status.reset();
-        }
-        this->auto_chat_engine.reset();
+        unload_chat_model();
         this->current_model_tag = "model-faker";
-        this->current_backend.clear();
-        this->current_requested_num_ctx.reset();
-        // The cached conversation lived in the engine just released.
-        this->prompt_cache.reset();
         try {
             auto [ensure_tag, engine] = get_auto_model(model_tag, this->supported_models, this->npu_device_inst);
             switch (downloader.is_model_downloaded(ensure_tag, false, /*fast_check=*/true)) {
@@ -876,6 +958,7 @@ void RestHandler::handle_systemone_models(std::function<void(const json&)> send_
 ///@param send_response the response callback
 void RestHandler::handle_systemone(const std::string& raw_body,
                                    std::function<void(const json&)> send_response) {
+    std::lock_guard engine_lock(engine_mutex);
     json reply;
     if (!this->decision_engine) {
         reply["__http_status"] = 404;
@@ -1086,6 +1169,13 @@ void RestHandler::handle_generate(const json& request,
                                  StreamResponseCallback send_streaming_response,
                                  std::shared_ptr<CancellationToken> cancellation_token) {
     try {
+        flm::http_guard::KeepAlive keep_alive;
+        if (auto bad = flm::http_guard::parse_keep_alive(request, keep_alive)) {
+            send_response(*bad);
+            return;
+        }
+        std::lock_guard engine_lock(engine_mutex);
+        if (handle_unload_request(request, keep_alive, "prompt", send_response)) return;
         std::string prompt = request["prompt"];
         bool stream = request.value("stream", true);
         std::string model = request.value("model", current_model_tag);
@@ -1100,8 +1190,9 @@ void RestHandler::handle_generate(const json& request,
             send_response(error_response);
             return;
         }
+        auto chat_request = track_chat_request(keep_alive);
         auto load_end_time = time_utils::now();
-      
+
         chat_meta_info_t meta_info;
         lm_uniform_input_t uniformed_input;
         uniformed_input.requested_max_new_tokens =
@@ -1210,6 +1301,13 @@ void RestHandler::handle_chat(const json& request,
                              StreamResponseCallback send_streaming_response,
                              std::shared_ptr<CancellationToken> cancellation_token) {
     try {
+        flm::http_guard::KeepAlive keep_alive;
+        if (auto bad = flm::http_guard::parse_keep_alive(request, keep_alive)) {
+            send_response(*bad);
+            return;
+        }
+        std::lock_guard engine_lock(engine_mutex);
+        if (handle_unload_request(request, keep_alive, "messages", send_response)) return;
         nlohmann::ordered_json messages = request["messages"];
         bool stream = request.value("stream", false);
         std::string model = request.value("model", current_model_tag);
@@ -1240,8 +1338,9 @@ void RestHandler::handle_chat(const json& request,
             send_response(error_response);
             return;
         }
+        auto chat_request = track_chat_request(keep_alive);
         auto load_end_time = time_utils::now();
-       
+
         configure_chat_engine_parameters(options, request);
 
         // messages = normalize_messages(messages);
@@ -1356,6 +1455,7 @@ void RestHandler::handle_embeddings(const json& request,
                                    std::function<void(const json&)> send_response,
                                    StreamResponseCallback send_streaming_response) {
     try {
+        std::lock_guard engine_lock(engine_mutex);
         std::string model = request["model"];
         std::vector<std::string> inputs;
 
@@ -1492,25 +1592,32 @@ void RestHandler::handle_ps(const json& request,
                              StreamResponseCallback send_streaming_response) {
     try {
         std::optional<json> status;
+        std::optional<std::chrono::steady_clock::time_point> deadline;
         {
             std::lock_guard lock(this->loaded_model_status_mutex);
             status = this->loaded_model_status;
+            deadline = this->chat_idle_deadline;
         }
         json response = {{"models", json::array()}};
         if (status) {
-            const auto expires = std::chrono::system_clock::to_time_t(
-                std::chrono::system_clock::now() + std::chrono::hours(1));
-            std::tm utc{};
+            (*status)["expires_at"] = nullptr;
+            if (deadline) {
+                const auto remaining = *deadline - std::chrono::steady_clock::now();
+                const auto expires = std::chrono::system_clock::to_time_t(
+                    std::chrono::ceil<std::chrono::seconds>(std::chrono::system_clock::now() +
+                        std::chrono::duration_cast<std::chrono::system_clock::duration>(remaining)));
+                std::tm utc{};
 #ifdef _WIN32
-            if (gmtime_s(&utc, &expires) != 0)
+                if (gmtime_s(&utc, &expires) != 0)
 #else
-            if (gmtime_r(&expires, &utc) == nullptr)
+                if (gmtime_r(&expires, &utc) == nullptr)
 #endif
-                throw std::runtime_error("Cannot format model expires_at");
-            std::ostringstream formatted;
-            formatted.imbue(std::locale::classic());
-            formatted << std::put_time(&utc, "%Y-%m-%dT%H:%M:%SZ");
-            (*status)["expires_at"] = formatted.str();
+                    throw std::runtime_error("Cannot format model expires_at");
+                std::ostringstream formatted;
+                formatted.imbue(std::locale::classic());
+                formatted << std::put_time(&utc, "%Y-%m-%dT%H:%M:%SZ");
+                (*status)["expires_at"] = formatted.str();
+            }
             response["models"].push_back(std::move(*status));
         }
         send_response(response);
@@ -1589,6 +1696,12 @@ void RestHandler::handle_openai_chat_completion(const json& request,
             send_response({{"error", {{"message", "'messages' is required and must be an array"}, {"type", "invalid_request_error"}, {"code", 400}}}});
             return;
         }
+        flm::http_guard::KeepAlive keep_alive;
+        if (auto bad = flm::http_guard::parse_keep_alive(request, keep_alive)) {
+            send_response(*bad);
+            return;
+        }
+        std::lock_guard engine_lock(engine_mutex);
         json current_messages = request.at("messages");
         std::string model = value_or(request, "model", current_model_tag);
         const std::string request_backend = value_or(request, "backend", std::string());
@@ -1639,6 +1752,7 @@ void RestHandler::handle_openai_chat_completion(const json& request,
             send_response(ModelLoadFailedResponse(model));
             return;
         }
+        auto chat_request = track_chat_request(keep_alive);
         auto load_end_time = time_utils::now();
         if (logprobs_top_n >= 0 && !auto_chat_engine->supports_logprobs()) {
             send_response({{"error", {{"message", "logprobs is not supported by " + model},
@@ -1947,6 +2061,7 @@ void RestHandler::handle_openai_audio_transcriptions(const json& request,
                                         StreamResponseCallback send_streaming_response,
                                         std::shared_ptr<CancellationToken> cancellation_token) {
     try {
+        std::lock_guard engine_lock(engine_mutex);
         std::string model = request["model"];
         std::string file_content = request["file"].get<std::string>();
         std::vector<uint8_t> audio_raw(file_content.begin(), file_content.end());
@@ -2079,6 +2194,12 @@ void RestHandler::handle_openai_completion(const json& request,
             send_response({{"error", {{"message", "'prompt' is required and must be a string"}, {"type", "invalid_request_error"}, {"code", 400}}}});
             return;
         }
+        flm::http_guard::KeepAlive keep_alive;
+        if (auto bad = flm::http_guard::parse_keep_alive(request, keep_alive)) {
+            send_response(*bad);
+            return;
+        }
+        std::lock_guard engine_lock(engine_mutex);
         std::string prompt = request.at("prompt");
         std::string model = value_or(request, "model", current_model_tag);
         const std::string request_backend = value_or(request, "backend", std::string());
@@ -2103,6 +2224,7 @@ void RestHandler::handle_openai_completion(const json& request,
             send_response(ModelLoadFailedResponse(model));
             return;
         }
+        auto chat_request = track_chat_request(keep_alive);
         // This shares the engine with /v1/chat/completions and replaces the
         // conversation in it, so the chat cache no longer describes it.
         this->prompt_cache.reset();

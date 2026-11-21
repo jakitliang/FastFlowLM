@@ -8,6 +8,10 @@
  */
 #pragma once
 #include <optional>
+#include <chrono>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
 
 #include "AutoModel/all_models.hpp"
 #ifndef FASTFLOWLM_LINUX_LIMITED_MODELS
@@ -32,6 +36,7 @@ using json = nlohmann::ordered_json;
 
 // Forward declaration
 struct CancellationToken;
+class NPURequestCompletionGuard;
 class chat_logprobs_aligner;
 
 ///@brief Stream callback type for sending streaming responses
@@ -125,6 +130,13 @@ private:
                              const std::string& request_backend = "",
                              std::optional<int> requested_num_ctx = std::nullopt,
                              const char* num_ctx_param = "num_ctx");
+    void unload_chat_model();
+    void set_chat_idle_deadline(std::optional<std::chrono::steady_clock::time_point> deadline);
+    NPURequestCompletionGuard track_chat_request(std::chrono::milliseconds keep_alive);
+    void finish_chat_request(std::chrono::milliseconds keep_alive);
+    void wait_for_chat_expiry();
+    bool handle_unload_request(const json& request, std::chrono::milliseconds keep_alive,
+                               const char* input, const std::function<void(const json&)>& send_response);
     bool is_known_model(const std::string& model_tag);
     void ensure_asr_model_loaded(const std::string& model_tag);
     void ensure_embed_model_loaded(const std::string& model_tag);
@@ -135,18 +147,22 @@ private:
                                 chat_logprobs_aligner* logprobs = nullptr);
 
 
+    // The device must outlive the engines that use it.
+    flm_rt::device* npu_device_inst;
+    std::optional<flm_rt::device> owned_device;
     std::unique_ptr<AutoModel> auto_chat_engine;
     std::unique_ptr<AutoDecisionModel> decision_engine;
 #ifndef FASTFLOWLM_LINUX_LIMITED_MODELS
     std::unique_ptr<Whisper> whisper_engine;
     std::unique_ptr<AutoEmbeddingModel> auto_embedding_engine;
 #endif
-    // Non-RAI: RestHandler owns the device. RAI: main passes corelib's device.
-    flm_rt::device* npu_device_inst;
-    // Non-RAI path: owned device so constructor errors propagate.
-    std::optional<flm_rt::device> owned_device;
+    // The expiry worker must not destroy a hardware context during any inference.
+    std::mutex engine_mutex;
     std::mutex loaded_model_status_mutex;
     std::optional<json> loaded_model_status;
+    std::optional<std::chrono::steady_clock::time_point> chat_idle_deadline;
+    std::condition_variable chat_idle_cv;
+    bool stop_chat_idle_worker = false;
     model_list& supported_models;
     ModelDownloader& downloader;
     std::string current_model_tag;
@@ -174,4 +190,5 @@ private:
     /// \brief the backend the currently loaded model was asked for
     std::string current_backend;
     PromptCache prompt_cache;
+    std::thread chat_idle_worker;
 };
