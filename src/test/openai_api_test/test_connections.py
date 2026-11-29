@@ -171,6 +171,31 @@ def server_still_serves(api: Api) -> None:
     flm_api.check_message_contract(api.ok(api.body(user("Say hi."), max_tokens=16)))
 
 
+@case
+def cors_preflight_allows_user_agent(api: Api) -> None:
+    """A WebView can send a JSON chat request with a custom User-Agent."""
+    origin = "capacitor://localhost"
+    requested_headers = {"content-type", "authorization", "user-agent"}
+    request = urllib.request.Request(
+        api.url,
+        method="OPTIONS",
+        headers={
+            "Origin": origin,
+            "Access-Control-Request-Method": "POST",
+            "Access-Control-Request-Headers": ", ".join(sorted(requested_headers)),
+        },
+    )
+    with urllib.request.urlopen(request, timeout=api.timeout) as response:
+        expect(200 <= response.status < 300, f"preflight returned {response.status}")
+        allowed_origin = response.headers.get("Access-Control-Allow-Origin")
+        expect(allowed_origin in (origin, "*"), f"preflight did not allow {origin}")
+        allowed_methods = response.headers.get("Access-Control-Allow-Methods", "").split(",")
+        expect("POST" in {method.strip() for method in allowed_methods}, "preflight did not allow POST")
+        allowed_headers = response.headers.get("Access-Control-Allow-Headers", "").split(",")
+        missing = requested_headers - {header.strip().lower() for header in allowed_headers}
+        expect(not missing, f"preflight did not allow: {', '.join(sorted(missing))}")
+
+
 CASES = flm_api.collect(globals())
 
 if __name__ == "__main__":

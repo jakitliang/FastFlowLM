@@ -136,6 +136,8 @@ flm serve llama3.2:1b --socket 20
 
 CORS lets browser apps hosted on a different origin call your FLM server safely.
 
+FLM allows `Content-Type`, `Authorization`, `X-Requested-With`, and `User-Agent` in CORS preflight requests.
+
 - Enable CORS
 
 ```shell

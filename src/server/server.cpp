@@ -15,6 +15,9 @@
 #include <iomanip>
 #include <locale>
 
+namespace {
+constexpr char kCorsAllowedHeaders[] = "Content-Type, Authorization, X-Requested-With, User-Agent";
+}
 
 // Global NPU access control
 std::mutex g_npu_access_mutex;
@@ -261,7 +264,7 @@ void HttpSession::handle_request(bool cors) {
 
         options_res->set("Access-Control-Allow-Origin", "*");
         options_res->set("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
-        options_res->set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Requested-With");
+        options_res->set("Access-Control-Allow-Headers", kCorsAllowedHeaders);
 
         options_res->prepare_payload();
         auto self = shared_from_this();
@@ -324,7 +327,7 @@ void HttpSession::write_response() {
 
     res_.set("Access-Control-Allow-Origin", "*");
     res_.set("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
-    res_.set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Requested-With");
+    res_.set("Access-Control-Allow-Headers", kCorsAllowedHeaders);
 
 
     http::async_write(socket_, res_,
@@ -410,8 +413,9 @@ void HttpSession::write_streaming_response(const json& data, bool is_final) {
         headers += "Transfer-Encoding: chunked\r\n";
         headers += "Access-Control-Allow-Origin: *\r\n";
         headers += "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n";
-        headers += "Access-Control-Allow-Headers: Content-Type, Authorization, X-Requested-With\r\n";
-        headers += "\r\n";
+        headers += "Access-Control-Allow-Headers: ";
+        headers += kCorsAllowedHeaders;
+        headers += "\r\n\r\n";
         
         // Send headers synchronously
         boost::system::error_code ec;
