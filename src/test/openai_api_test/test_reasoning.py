@@ -214,6 +214,25 @@ def think_switch_is_per_request(api: Api) -> None:
 
 
 @case
+def nemotron_dflash_thinking_switch(api: Api) -> None:
+    if api.model not in ("nemotron3.5-bolt-dflash:e4b", "nemotron3.5-bolt-dflash-flash:e4b"):
+        raise Skip("Nemotron DFlash thinking switch regression")
+    messages = user("How many positive divisors does 360 have? Give the result.")
+    for think in (True, False):
+        body = api.body(messages, think=think, max_tokens=512)
+        choice = api.ok(body)
+        msg = flm_api.check_message_contract(choice)
+        expect(choice["finish_reason"] == "stop" and msg["content"].strip(), "expected a complete answer")
+        if think:
+            expect(bool(msg.get("reasoning_content", "").strip()), "think=true returned no reasoning")
+        else:
+            expect("reasoning_content" not in msg, "think=false returned reasoning_content")
+        folded = flm_api.check_stream_contract(api.ok_stream(body), include_usage=False)
+        expect(folded.finish_reason == "stop" and folded.content.strip(), "expected a complete streamed answer")
+        expect(bool(folded.reasoning.strip()) == think, f"stream did not honor think={think}")
+
+
+@case
 def gpt_oss_thinking_default_is_restored(api: Api) -> None:
     if api.model != "gpt-oss:20b":
         raise Skip("GPT-OSS 20B defaults to thinking on")
