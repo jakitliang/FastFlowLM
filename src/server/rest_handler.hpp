@@ -9,6 +9,9 @@
 #pragma once
 #include <optional>
 #include <mutex>
+#include <chrono>
+#include <condition_variable>
+#include <thread>
 
 #include "AutoModel/all_models.hpp"
 #ifndef FASTFLOWLM_LINUX_LIMITED_MODELS
@@ -33,6 +36,7 @@ using json = nlohmann::ordered_json;
 
 // Forward declaration
 struct CancellationToken;
+class AcceleratorRequestCompletionGuard;
 class chat_sink;
 
 ///@brief Stream callback type for sending streaming responses
@@ -124,6 +128,18 @@ public:
         std::shared_ptr<CancellationToken> cancellation_token = nullptr);
 
 private:
+    struct IdleDeadline {
+        std::chrono::steady_clock::time_point steady;
+        std::chrono::system_clock::time_point wall;
+        bool operator==(const IdleDeadline&) const = default;
+    };
+    void clear_chat_idle_deadline();
+    AcceleratorRequestCompletionGuard track_chat_request(std::chrono::milliseconds keep_alive);
+    void finish_chat_request(std::chrono::milliseconds keep_alive);
+    void wait_for_chat_expiry();
+    void unload_chat_model();
+    bool handle_unload_request(const json& request, std::chrono::milliseconds keep_alive,
+                               const char* input, const std::function<void(const json&)>& send_response);
     bool ensure_model_loaded(const std::string& model_tag,
                              const std::string& request_backend = "", std::string* refusal = nullptr,
                              std::optional<int> requested_context = std::nullopt);
@@ -150,11 +166,15 @@ private:
     std::string asr_sidecar_tag;
     std::unique_ptr<AutoEmbeddingModel> auto_embedding_engine;
     std::string current_embedding_tag;
-    std::mutex embedding_mutex;
     bool embeddings_enabled = false;
     model_list& supported_models;
     ModelDownloader& downloader;
+    // Serialize expiry with work on the shared device. Take this before model_info_mutex.
+    std::mutex engine_mutex;
     std::mutex model_info_mutex;
+    std::optional<IdleDeadline> chat_idle_deadline;
+    std::condition_variable chat_idle_cv;
+    bool stop_chat_idle_worker = false;
     std::string current_model_tag = "model-faker";
     std::string loaded_backend;
     unsigned int loaded_context_length = 0;
@@ -183,4 +203,5 @@ private:
     flm::backend::BackendSelection loaded_selection;
     bool positional_tool_results = false;
     PromptCache prompt_cache;
+    std::thread chat_idle_worker;
 };

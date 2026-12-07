@@ -58,7 +58,7 @@ void RestHandler::handle_embeddings(const json& request,
             return;
         }
         if (cancelled()) throw EmbeddingCancelled();
-        std::lock_guard lock(embedding_mutex);
+        std::lock_guard lock(engine_mutex);
         std::string model = request.at("model");
         const auto& input = request.at("input");
         const json inputs = input.is_array() ? input : json::array({input});

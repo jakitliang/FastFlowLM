@@ -22,9 +22,24 @@ This page says what FLM does with the fields of a `/v1/chat/completions` or `/v1
 - [Reasoning in `reasoning_content`](#-reasoning-in-reasoning_content)
 - [Continuing an Assistant Message (`continue_final_message`)](#-continuing-an-assistant-message-continue_final_message)
 - [Fields FLM Doesn't Know](#-fields-flm-doesnt-know)
+- [Model idle timeout (`keep_alive`)](#model-idle-timeout-keep_alive)
 - [Long Prompts: Prefill Chunking](#-long-prompts-prefill-chunking)
 
 ---
+
+## Model idle timeout (`keep_alive`)
+
+`flm serve` unloads its chat/completion model after **5 minutes of inactivity** by default. The countdown starts when the request finishes, including after the final streaming chunk. Each request that uses the chat model sets a new timeout; omitting `keep_alive` restores the five-minute default. After unloading, name the model to load it again. Its in-memory prompt cache is not retained.
+
+Set `keep_alive` at the top level on `/api/chat`, `/api/generate`, `/v1/chat/completions`, or `/v1/completions`:
+
+| Value | Effect |
+|---|---|
+| `300`, `"30s"`, `"5m"`, `"1h30m"` | Unload after this idle duration. Numbers are seconds; strings use `h`, `m`, `s`, or `ms`. |
+| `0` | Unload when the request finishes. On `/api/chat` and `/api/generate`, omit `messages` or `prompt` (or send `[]` or `""`, respectively) to unload without inference. |
+| `-1` or a negative duration such as `"-1s"` | Keep the model loaded until another request changes its timeout, the server switches models, or the server stops. |
+
+`GET /api/ps` reports the deadline as a UTC timestamp, or `expires_at: null` when there is no deadline (for example, during generation or while the model is kept indefinitely). Checking status does not extend it. This setting is separate from HTTP connection keep-alive and does not set a timeout on embedding, transcription, or decision sidecars.
 
 ## 🎚️ Sampling Fields
 
