@@ -13,6 +13,7 @@ parent: Models
 - **Speed:** 1.3x to 1.9x the decode speed of `nemotron3.5-bolt:e4b`, from short prompts to 16k tokens of context
   ([benchmarks](https://fastflowlm.com/docs/benchmarks/nemotron3.5-bolt-dflash_results/))
 - **Think / Conversational mode / Tool Calling / Vision / Audio:** as `nemotron3.5-bolt:e4b`
+- **Thinking control:** Set `think: true` or `think: false` per request on `/v1/chat/completions`, including streaming. Turning thinking off suppresses `reasoning_content`; the answer can still explain its steps.
 - **Packages:** two downloads. The main weights are the `nemotron3.5-bolt:e4b` package (`Nemotron-3.5-Bolt-E4B-NPU2`, about 8.5 GiB); the
   draft is [`Nemotron-3.5-Bolt-E4B-DFlash-NPU2`](https://huggingface.co/FastFlowLM/Nemotron-3.5-Bolt-E4B-DFlash-NPU2) (0.25 GiB).
   `flm pull nemotron3.5-bolt-dflash:e4b` downloads whichever is missing
@@ -76,6 +77,7 @@ Expected: `1, 2, 3, ..., 40` followed by `done`, at a visibly higher speed than 
 - **Image and audio start-up:** about 9 % faster for a picture and 5 to 23 % for audio than before (host-side work of the vision and audio encoders and the decode loop was trimmed); the flash prefill itself is unchanged, since it is the faster choice for short prompts (see the note below).
 - **Think / Conversational mode / Vision / Audio:** as `nemotron3.5-bolt:e4b`. Tool calling is not supported (the `tools` field is dropped).
   Images default to the smallest visual token budget (70) and only the first 30 seconds of an audio clip are used
+- **Thinking control:** This single-turn variant also accepts `think: true` and `think: false` on `/v1/chat/completions`, including streaming.
 - **Packages:** the same two downloads as `nemotron3.5-bolt-dflash:e4b` (`Nemotron-3.5-Bolt-E4B-NPU2`, about 8.5 GiB, and the 0.25 GiB draft
   `Nemotron-3.5-Bolt-E4B-DFlash-NPU2`). Nothing new to download if you already have that tag
 - **Max / Default Context Length:** 1k tokens (fixed, like every flash model)
