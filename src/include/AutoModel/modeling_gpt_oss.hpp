@@ -12,6 +12,7 @@ class GPT_OSS : public AutoModel {
 private:
 
     bool enable_think = true;
+    bool tools_in_prompt = false;
 
     std::string reasoning_effort = "low";
     std::string model_identity = "You are ChatGPT, a large language model trained by OpenAI.";
@@ -42,6 +43,10 @@ public:
     bool thinking_enabled() const override {
         return this->enable_think;
     }
+    bool tools_enabled() const override {
+        return this->tools_in_prompt;
+    }
+    std::shared_ptr<decode_constraint> make_constraint(const chat_constraint_request& request) override;
 
     /// \brief request settings the model loaded with (see AutoModel::save_request_settings)
     std::string loaded_reasoning_effort = "low";

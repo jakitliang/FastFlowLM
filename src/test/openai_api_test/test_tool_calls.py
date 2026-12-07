@@ -447,6 +447,44 @@ def positional_single_round_trips(api: Api) -> None:
         expect("23" in text, f"single-call result missing from the answer: {text!r}")
 
 
+@case
+def gpt_oss_single_tool_round_trip(api: Api) -> None:
+    if api.model != "gpt-oss:20b":
+        raise Skip("GPT-OSS 20B template regression")
+    messages = user("Use get_weather for Paris, then report the temperature from its result.")
+    first = api.ok(api.body(messages, tools=WEATHER_TOOLS, tool_choice=function_choice("get_weather"),
+                            think=False, max_tokens=128))
+    calls = expect_calls(first, WEATHER_TOOLS)
+    expect(len(calls) == 1, f"expected one call, got {calls!r}")
+    expect("paris" in calls[0]["function"]["arguments"].lower(), f"wrong arguments: {calls[0]!r}")
+    messages += [
+        {"role": "assistant", "content": None, "tool_calls": calls},
+        {"role": "tool", "tool_call_id": calls[0]["id"],
+         "content": json.dumps({"temperature_c": 23, "sky": "sunny"})},
+    ]
+    answer = api.ok(api.body(messages, tools=WEATHER_TOOLS, tool_choice="none", think=False, max_tokens=128))
+    msg = flm_api.check_message_contract(answer)
+    expect(answer["finish_reason"] == "stop" and "23" in (msg["content"] or "") and not msg.get("tool_calls"),
+           f"expected an answer using the tool result: {answer!r}")
+
+
+@case
+def gpt_oss_auto_tool_or_answer(api: Api) -> None:
+    if api.model != "gpt-oss:20b":
+        raise Skip("GPT-OSS 20B template regression")
+    body = api.body(user("What is 2 + 2? Just give the number."), tools=WEATHER_TOOLS,
+                    tool_choice="auto", think=True, max_tokens=512)
+    answer = api.ok(body)
+    msg = flm_api.check_message_contract(answer)
+    expect(answer["finish_reason"] == "stop" and not msg.get("tool_calls") and (msg["content"] or "").strip() == "4",
+           f"expected a direct answer without tools: {answer!r}")
+    body["messages"] = user(WEATHER_PROMPT)
+    calls = expect_streamed_calls(api, body, WEATHER_TOOLS)
+    expect(len(calls) == 1 and calls[0]["function"]["name"] == "get_weather", f"unexpected calls: {calls!r}")
+    args = json.loads(calls[0]["function"]["arguments"])
+    expect(args["city"].lower() == "paris", f"wrong city: {args!r}")
+
+
 CASES = flm_api.collect(globals())
 
 if __name__ == "__main__":

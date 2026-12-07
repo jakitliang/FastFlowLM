@@ -9,7 +9,11 @@ parent: Models
 
 - **Type:** Text-to-Text
 - **Think:** Low / Medium / High (reasoning effort)
-- **Tool Calling Support:** No 
+- **Tool Calling Support:** Yes, one call per assistant turn through `/v1/chat/completions`.
+  Parallel calls are not supported; send each tool result back with its `tool_call_id` before the next turn.
+  Keep thinking enabled (the default) with `tool_choice: "auto"`; with `think: false`, the model
+  may call an offered tool even when it is not needed. Use `tool_choice: "none"` to prohibit a call,
+  or name a function when the client has already chosen one.
 - **Prefix cache (server mode):** Yes, saved prompts are reused (see [Prefix Cache (Prompt Reuse)](https://fastflowlm.com/docs/instructions/server/prefix_cache/))
 - **Base Model:** [openai/gpt-oss-20b](https://huggingface.co/openai/gpt-oss-20b)
 - **Quantization:** Q4_1

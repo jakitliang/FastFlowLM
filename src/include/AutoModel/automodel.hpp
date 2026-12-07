@@ -754,7 +754,7 @@ public:
 	/// \brief Build the sampling constraint a request asks for
 	/// \return null when the request needs no constraint
 	/// \throws std::invalid_argument when the model cannot do what the request asks
-	std::shared_ptr<decode_constraint> make_constraint(const chat_constraint_request& request);
+	virtual std::shared_ptr<decode_constraint> make_constraint(const chat_constraint_request& request);
 	/// \brief Insert the tokens
 	/// \param tokens the tokens
 	/// \param is_system_prompt the is system prompt
@@ -798,5 +798,4 @@ public:
 	virtual std::string apply_chat_template(nlohmann::ordered_json& messages, nlohmann::ordered_json tools = nlohmann::ordered_json::object(), bool continue_final_message = false) = 0;
 
 };
-
 
