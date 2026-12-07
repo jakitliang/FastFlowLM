@@ -216,6 +216,31 @@ def think_switch_is_per_request(api: Api) -> None:
                "think=false returned reasoning_content after a think=true request")
 
 
+@case
+def gpt_oss_thinking_default_is_restored(api: Api) -> None:
+    if api.model != "gpt-oss:20b":
+        raise Skip("GPT-OSS 20B defaults to thinking on")
+    messages = user(PROMPT)
+    body = api.body(messages, think=False, max_tokens=128)
+    native = api.post({
+        "model": api.model, "messages": messages, "think": False,
+        "options": {"num_predict": 128, "top_k": 1, "temperature": 0.0},
+    }, url=api.url.replace("/v1/chat/completions", "/api/chat"))
+    expect(native.status == 200 and "error" not in native.body, f"native chat failed: {native.body!r}")
+    msg = native.body["message"]
+    expect("analysis<|message|>" not in msg["content"] and "reasoning_content" not in msg,
+           f"native chat exposed reasoning: {msg!r}")
+    _, final_marker, answer = msg["content"].partition("<|channel|>final<|message|>")
+    expect(final_marker and answer.split("<|", 1)[0].strip(), f"native chat did not answer: {msg!r}")
+
+    off = flm_api.check_message_contract(api.ok(body))
+    expect("reasoning_content" not in off and off["content"].strip(), f"thinking-off reply: {off!r}")
+    del body["think"]
+    body["max_tokens"] = THINK_BUDGET
+    default = flm_api.check_message_contract(api.ok(body))
+    expect(bool(default.get("reasoning_content")), "omitting think after think=false did not restore thinking")
+
+
 def reads_nested_switch(api: Api) -> bool:
     """Whether this model is declared to read chat_template_kwargs.enable_thinking.
 

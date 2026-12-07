@@ -325,6 +325,8 @@ client.chat.completions.create(model="qwen3.5:9b", messages=msgs,
 
 > ℹ️ **The setting applies to its own request.** A request that doesn't mention `think` or `reasoning_effort` gets the model's default, not what an earlier request set. This holds for the `reasoning_effort` levels of GPT-OSS, Hy-Memory and Inkling-2 too.
 
+GPT-OSS defaults to thinking on. `think: false` disables its Harmony `analysis` channel even for plain chat without a response schema. On `/api/chat`, use the same top-level `think` field.
+
 What changes when thinking is off:
 
 - `reasoning_content` is left out of the response.
