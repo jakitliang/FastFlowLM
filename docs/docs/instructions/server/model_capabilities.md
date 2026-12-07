@@ -49,6 +49,11 @@ Each entry keeps the OpenAI fields (`id`, `object`, `created`, `owned_by`) and t
 
 The capability words are the ones Ollama uses; `context_length`, `architecture` and `supported_parameters` are the names OpenRouter uses for an OpenAI-style model list. All of them are read from one record per model, so they never disagree with each other.
 
+On builds with Chatbox compatibility, `GET /v1/models?installed=true&include=capabilities` combines two independent options:
+
+- `installed=true` lists only locally ready models from the OpenAI catalog, using the same readiness check as `flm list`. The result may be empty.
+- `include=capabilities` adds a `flm` object without replacing any top-level fields. `audio`, `vlm`, and `tools` mirror the catalog; `think` describes a thinking toggle, not whether the model can reason. `context_window_override` describes whether the chat model accepts `num_ctx`. When available, `reasoning_effort` lists the legacy client's supported effort choices and `max_position_embeddings` reports the limit declared in the local model configuration, not the runtime context.
+
 FLM reports no output limit, because it enforces none. A request without `max_tokens` gets 4,096 tokens.
 
 ---

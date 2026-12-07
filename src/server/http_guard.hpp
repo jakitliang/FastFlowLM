@@ -36,6 +36,20 @@ inline std::string route_path(std::string_view target) {
     return path;
 }
 
+inline bool query_has(std::string_view target, std::string_view parameter) {
+    const auto query = target.find_first_of("?#");
+    if (query == std::string_view::npos || target[query] != '?') return false;
+    target.remove_prefix(query + 1);
+    target = target.substr(0, target.find('#'));
+    while (!target.empty()) {
+        const auto next = target.find('&');
+        if (target.substr(0, next) == parameter) return true;
+        if (next == std::string_view::npos) break;
+        target.remove_prefix(next + 1);
+    }
+    return false;
+}
+
 /// Routes that run the model and so must take the NPU lock or queue. Every POST route whose
 /// handler reaches the engine belongs here; src/test/http_guard checks server.cpp against it.
 inline bool requires_npu_access(const std::string& method, const std::string& path) {

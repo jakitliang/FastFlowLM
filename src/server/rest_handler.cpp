@@ -81,23 +81,28 @@ std::optional<int> parse_num_ctx(const json& fields) {
     throw ContextRequestError("num_ctx must be a positive integer no greater than 2147483647.");
 }
 
+bool supports_context_override(const json& model) {
+    return !flm::is_single_turn(model);
+}
+
+std::optional<int> model_position_limit(const std::filesystem::path& path) {
+    std::ifstream input(path / "config.json");
+    if (!input) return std::nullopt;
+    const auto config = json::parse(input, nullptr, false);
+    const auto position_limit = [](const json& section) -> std::optional<int> {
+        const auto it = section.find("max_position_embeddings");
+        return it == section.end() ? std::nullopt : positive_int(*it);
+    };
+    if (const auto text = config.find("text_config"); text != config.end()) {
+        if (const auto limit = position_limit(*text)) return limit;
+    }
+    return position_limit(config);
+}
+
 int context_override_for(const ModelLoadPlan& plan, const std::filesystem::path& path,
                          int server_context, int requested) {
-    const auto& model = plan.info;
-    if (flm::is_single_turn(model))
-        throw ContextRequestError("This model has a fixed context length.");
-    auto limit = std::max(flm::context_length_for(model, -1), static_cast<long long>(server_context));
-    std::ifstream input(path / "config.json");
-    if (input) {
-        const auto config = json::parse(input, nullptr, false);
-        const auto position_limit = [](const json& section) -> std::optional<int> {
-            const auto it = section.find("max_position_embeddings");
-            return it == section.end() ? std::nullopt : positive_int(*it);
-        };
-        const auto text = config.find("text_config");
-        const auto text_limit = text == config.end() ? std::nullopt : position_limit(*text);
-        if (const auto declared = text_limit ? text_limit : position_limit(config)) limit = *declared;
-    }
+    auto limit = std::max(flm::context_length_for(plan.info, -1), static_cast<long long>(server_context));
+    if (const auto declared = model_position_limit(path)) limit = *declared;
     const auto backend_limit = flm::backend::BackendRegistry::instance()
         .traits(plan.family, plan.selection.backend, plan.selection.provider).max_context_length;
     if (backend_limit != 0) limit = std::min<long long>(limit, backend_limit);
@@ -105,6 +110,27 @@ int context_override_for(const ModelLoadPlan& plan, const std::filesystem::path&
         throw ContextRequestError("Requested context exceeds the supported limit of " +
                                   std::to_string(limit) + " tokens.");
     return static_cast<int>(std::min<long long>(std::max(requested, 512), limit));
+}
+
+json legacy_model_capabilities(const json& entry, const json& model,
+                               const std::filesystem::path& load_path) {
+    const auto& capabilities = entry.at("capabilities");
+    const auto has = [&](const char* key) {
+        return std::find(capabilities.begin(), capabilities.end(), key) != capabilities.end();
+    };
+    const auto& details = model.at("details");
+    const auto family = details.value("family", std::string());
+    json metadata = {
+        {"audio", has("audio")},
+        {"vlm", has("vision")},
+        {"tools", has("tools")},
+        {"think", details.value("think_toggleable", false)},
+        {"context_window_override", has("completion") && supports_context_override(model)}
+    };
+    if (family == "gpt-oss") metadata["reasoning_effort"] = {"low", "medium", "high"};
+    else if (family == "hy-memory") metadata["reasoning_effort"] = {"low", "high"};
+    if (const auto limit = model_position_limit(load_path)) metadata["max_position_embeddings"] = *limit;
+    return metadata;
 }
 
 // A failure is a value (chat_error) until a route writes it in its protocol's shape.
@@ -870,7 +896,7 @@ bool RestHandler::ensure_model_loaded(const std::string& model_tag,
         if (auto_chat_engine && current_model_tag == plan.tag && loaded_selection.backend == plan.selection.backend &&
             loaded_selection.provider == plan.selection.provider &&
             loaded_requested_context == requested_context) return true;
-        if (requested_context && flm::is_single_turn(plan.info))
+        if (requested_context && !supports_context_override(plan.info))
             throw ContextRequestError("This model has a fixed context length.");
 
         auto* device = plan.prepare_device(npu_device_inst, power_mode);
@@ -1502,11 +1528,27 @@ void RestHandler::handle_version(const json& request,
 ///@param request the request
 ///@param send_response the send response
 ///@param send_streaming_response the send streaming response
-void RestHandler::handle_models_openai(const json& request,
+void RestHandler::handle_models_openai(bool installed_only, bool include_capabilities,
     std::function<void(const json&)> send_response,
     StreamResponseCallback send_streaming_response) {
     try {
-        send_response(supported_models.get_all_models_openai(this->ctx_length));
+        auto response = supported_models.get_all_models_openai(this->ctx_length);
+        auto& entries = response.at("data");
+        if (installed_only) {
+            entries.erase(std::remove_if(entries.begin(), entries.end(), [this](const json& entry) {
+                const auto& tag = entry.at("id").get_ref<const std::string&>();
+                return downloader.is_model_downloaded(tag, /*sub_process_mode=*/true, /*fast_check=*/true)
+                    != ModelDownloader::ModelStatus::Ready;
+            }), entries.end());
+        }
+        if (include_capabilities) {
+            for (auto& entry : entries) {
+                const auto& tag = entry.at("id").get_ref<const std::string&>();
+                const auto model = supported_models.get_model_info(tag).second;
+                entry["flm"] = legacy_model_capabilities(entry, model, supported_models.get_load_path(tag));
+            }
+        }
+        send_response(response);
     }
     catch (const std::exception& e) {
         json error_response = { {"error", e.what()} };

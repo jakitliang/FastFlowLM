@@ -81,14 +81,15 @@ WEATHER_TOOL = {
 }
 
 
-def listing(api: Api) -> list[dict[str, Any]]:
-    url = api.url.removesuffix("/chat/completions") + "/models"
+def listing(api: Api, query: str = "") -> list[dict[str, Any]]:
+    url = api.url.removesuffix("/chat/completions") + "/models" + query
     with urllib.request.urlopen(url, timeout=api.timeout) as reply:
         expect(reply.status == 200, f"/v1/models: expected HTTP 200, got {reply.status}")
         body = json.load(reply)
     expect(body.get("object") == "list" and isinstance(body.get("data"), list),
            f"unexpected models envelope: {str(body)[:200]}")
-    expect(len(body["data"]) > 0, "/v1/models lists no model")
+    if not query.startswith("?installed=true"):
+        expect(len(body["data"]) > 0, "/v1/models lists no model")
     return body["data"]
 
 
@@ -98,6 +99,29 @@ def entry_of(api: Api, model: str) -> dict[str, Any] | None:
 
 def strings(value: Any) -> bool:
     return isinstance(value, list) and all(isinstance(item, str) for item in value)
+
+
+@case
+def chatbox_discovery_keeps_filter_and_metadata_independent(api: Api) -> None:
+    all_models = listing(api, "?not_installed=true&include=capabilities_extra")
+    expect(all("flm" not in entry for entry in all_models), "metadata enabled by partial query match")
+    with_metadata = listing(api, "?include=capabilities")
+    expect({entry["id"] for entry in with_metadata} == {entry["id"] for entry in all_models},
+           "metadata must not filter the catalog")
+    installed = listing(api, "?installed=true")
+    chatbox = listing(api, "?installed=true&include=capabilities")
+    expect(all("flm" not in entry for entry in installed), "installed filter enabled metadata")
+    expect({entry["id"] for entry in chatbox} == {entry["id"] for entry in installed}
+           <= {entry["id"] for entry in with_metadata}, "installed filter changed with metadata")
+    for entry in with_metadata + chatbox:
+        metadata = entry.get("flm")
+        expect(isinstance(metadata, dict), f"{entry['id']}: missing Chatbox metadata")
+        for key, capability in (("vlm", "vision"), ("audio", "audio"), ("tools", "tools")):
+            expect(metadata.get(key) is (capability in entry["capabilities"]),
+                   f"{entry['id']}: {key} disagrees with the catalog capabilities")
+        expect(isinstance(metadata.get("think"), bool)
+               and isinstance(metadata.get("context_window_override"), bool),
+               f"{entry['id']}: missing explicit thinking/context controls")
 
 
 @case

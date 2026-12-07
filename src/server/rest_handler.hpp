@@ -73,7 +73,7 @@ public:
                       std::function<void(const json&)> send_response,
                       StreamResponseCallback send_streaming_response);
     
-    void handle_models_openai(const json& request,
+    void handle_models_openai(bool installed_only, bool include_capabilities,
                             std::function<void(const json&)> send_response,
                             StreamResponseCallback send_streaming_response);
 
