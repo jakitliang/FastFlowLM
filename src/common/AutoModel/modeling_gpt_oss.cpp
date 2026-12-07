@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cctype>
 #include <iterator>
+#include <utility>
 
 namespace {
 std::string trim_left(const std::string& text) {
@@ -21,6 +22,7 @@ std::string trim_right(const std::string& text) {
     const auto last = std::find_if(text.rbegin(), text.rend(), [](unsigned char c) { return !std::isspace(c); });
     return std::string(text.begin(), last.base());
 }
+
 } // namespace
 
 GPT_OSS::GPT_OSS(flm_rt::device* npu_device_inst) : AutoModel(npu_device_inst, "gpt-oss") {}
@@ -33,6 +35,8 @@ void GPT_OSS::load_model(std::string model_path, json model_info, int default_co
     this->setup_tokenizer(model_path);
     this->sampler.reset();
     this->enable_think = true;
+    const auto tools = model_info.find("tools");
+    this->tools_in_prompt = tools != model_info.end() && tools->is_boolean() && tools->get<bool>();
 
     sampler_config config;
     config.top_k = 10;
@@ -66,9 +70,18 @@ std::string GPT_OSS::apply_chat_template(nlohmann::ordered_json& messages, nlohm
     inputs.extra_context["reasoning_effort"] = this->reasoning_effort;
     inputs.extra_context["model_identity"] = this->model_identity;
     inputs.extra_context["role"] = this->role;
-    //inputs.tools = tools;
+    if (this->tools_enabled() && tools.is_array() && !tools.empty()) {
+        inputs.tools = std::move(tools);
+    }
 
     return this->_render_chat_template(inputs, continue_final_message);
+}
+
+std::shared_ptr<decode_constraint> GPT_OSS::make_constraint(const chat_constraint_request& request) {
+    auto single_call = request;
+    // The packaged template replays only the first call of an assistant turn.
+    single_call.parallel_tool_calls = false;
+    return AutoModel::make_constraint(single_call);
 }
 
 bool GPT_OSS::_continue_verbatim(std::vector<int>& tokens, std::optional<int> requested_max_new_tokens) {
@@ -167,8 +180,17 @@ bool GPT_OSS::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input, std
         }
     }
     if (!input.messages.empty()) { // already a formated messages, usually from REST API
-        templated_text = this->apply_chat_template(input.messages);
-        //templated_text = this->apply_chat_template(input.messages, input.tools);
+        if (this->tools_enabled()) {
+            for (const auto& message : input.messages) {
+                const auto calls = message.find("tool_calls");
+                if (calls != message.end() && calls->is_array() && calls->size() > 1) {
+                    throw ModelRequestError(400, false,
+                        "GPT-OSS supports only one tool call per assistant message",
+                        "invalid_request_error");
+                }
+            }
+        }
+        templated_text = this->apply_chat_template(input.messages, input.tools);
     }
     else if (!input.prompt.empty()) { // a pure text, usually from the cli
         nlohmann::ordered_json messages;

@@ -2224,6 +2224,7 @@
             "20b": {
                 "supported_platforms": ["aie2p"],
                 "name": "GPT-OSS-20B-NPU2",
+                "tools": true,
                 "url": "https://huggingface.co/FastFlowLM/GPT-OSS-20B-NPU2",
                 "file_url": "https://huggingface.co/api/models/FastFlowLM/GPT-OSS-20B-NPU2/tree/main",
                 "ms_url": "https://modelscope.cn/models/amd/GPT-OSS-20B-NPU2",
