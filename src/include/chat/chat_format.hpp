@@ -19,6 +19,7 @@ enum class chat_format_kind {
     HARMONY,        // <|channel|>analysis / commentary to=functions.f / final           (gpt-oss)
     GLM_XML,        // <tool_call>f<arg_key>k</arg_key><arg_value>v</arg_value></tool_call>  (Laguna, GLM-4.5)
     INKLING,        // <|message_model|>f<|content_invoke_tool_json|>{"name":"f","args":{..}}<|end_message|> (Inkling 2)
+    LLAMA_JSON,     // <|python_tag|>{"name":"f","parameters":{..}}<|eom_id|>
 };
 
 /// \brief Everything the parser needs to know about one model's output syntax

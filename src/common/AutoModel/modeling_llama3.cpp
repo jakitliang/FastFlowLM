@@ -14,6 +14,9 @@ Llama3::Llama3(flm_rt::device* npu_device_inst) : AutoModel(npu_device_inst, "Ll
 void Llama3::load_model(std::string model_path, json model_info, int default_context_length, bool enable_preemption, const std::string& backend) {
     this->_shared_load_backend(model_path, model_info, default_context_length, enable_preemption, backend);
     this->setup_tokenizer(model_path);
+    if (model_info.value("tools", false)) {
+        this->chat_format = chat_format_make(chat_format_kind::LLAMA_JSON, false);
+    }
     this->sampler.reset();
 
     sampler_config config;
@@ -37,6 +40,21 @@ std::string Llama3::apply_chat_template(nlohmann::ordered_json& messages, nlohma
     minja::chat_template_inputs inputs;
     inputs.messages = messages;
     inputs.extra_context = this->extra_context;
+    if (this->tools_enabled() && tools.is_array() && !tools.empty()) {
+        inputs.tools = tools;
+        inputs.extra_context["tools_in_user_message"] = false;
+        const auto instruction = "When a tool is needed, begin the function call with " +
+            this->chat_format.tool_start + " immediately before the JSON. "
+            "After receiving a tool result, use it to answer. If no tool is needed, answer normally.";
+        if (!inputs.messages.empty() && inputs.messages.front().value("role", "") == "system") {
+            auto& content = inputs.messages.front()["content"];
+            if (content.is_null()) content = instruction;
+            else if (content.is_string()) content.get_ref<std::string&>().append("\n\n").append(instruction);
+        } else {
+            inputs.messages.insert(inputs.messages.begin(), nlohmann::ordered_json{
+                {"role", "system"}, {"content", instruction}});
+        }
+    }
     return this->_render_chat_template(inputs, continue_final_message);
 }
 
@@ -60,7 +78,17 @@ bool Llama3::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input, std:
         return false;
     }
     if (!input.messages.empty()) { // already a formated messages, usually from REST API
-        templated_text = this->apply_chat_template(input.messages, nlohmann::ordered_json::object(), meta_info.continue_final_message);
+        if (this->tools_enabled()) {
+            for (const auto& message : input.messages) {
+                const auto calls = message.find("tool_calls");
+                if (message.value("role", "") == "assistant" && calls != message.end() && calls->is_array() &&
+                    calls->size() != 1) {
+                    throw ModelRequestError(400, false, "Llama 3.2 requires one tool call per assistant message with tool_calls",
+                                            "invalid_request_error");
+                }
+            }
+        }
+        templated_text = this->apply_chat_template(input.messages, input.tools, meta_info.continue_final_message);
     }
     else if (!input.prompt.empty()) { // a pure text, usually from the cli
         nlohmann::ordered_json messages;
