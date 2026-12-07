@@ -95,6 +95,59 @@ def expect_400(status: int, body: Any, param: str | None, where: str) -> None:
         expect(err.get("param") == param, f"{where}: param {err.get('param')!r}, want {param!r}")
 
 
+@case
+def invalid_num_ctx_is_rejected_before_loading(api: Api) -> None:
+    for value in (None, True, "512", 512.0, 0, -1, 2**31, 2**64, [], {}):
+        for path, param, fields in (
+            ("/v1/chat/completions", "num_ctx", {"num_ctx": value}),
+            ("/api/chat", "options.num_ctx", {"options": {"num_ctx": value}}),
+        ):
+            status, _, reply = call(api, "POST", path, {
+                "model": "not-a-real-fastflow-model:0b", "messages": [], "stream": True, **fields,
+            })
+            expect_400(status, reply, param, f"{path}: {value!r}")
+
+
+@case
+def context_override_is_reported_and_reverts(api: Api) -> None:
+    if os.environ.get("FLM_TEST_CONTEXT_OVERRIDE") != "1":
+        raise Skip("set FLM_TEST_CONTEXT_OVERRIDE=1 on an isolated server with a downloaded chat model")
+
+    messages = [{"role": "user", "content": "Say hello."}]
+
+    def chat(path: str, **fields: Any) -> dict:
+        status, _, reply = call(api, "POST", path, {
+            "model": api.model, "messages": messages, "stream": False, "think": False, **fields,
+        }, timeout=api.timeout)
+        expect(status == 200 and "error" not in reply, f"{path}: {status} {reply!r:.300}")
+        status, _, reply = call(api, "GET", "/api/ps")
+        expect(status == 200 and len(reply["models"]) == 1, f"unexpected /api/ps: {reply}")
+        model = reply["models"][0]
+        expect(model["model"] == api.model and model["context_length"] > 0, str(model))
+        return model
+
+    openai = "/v1/chat/completions"
+    native = "/api/chat"
+    default = chat(openai, max_tokens=4)
+    expect("requested_context_length" not in default, str(default))
+    try:
+        loaded = chat(openai, max_tokens=4, num_ctx=1024)
+        expect(loaded["context_length"] == loaded["requested_context_length"] == 1024, str(loaded))
+        loaded = chat(native, options={"num_predict": 4, "num_ctx": 1})
+        expect(loaded["context_length"] == 512 and loaded["requested_context_length"] == 1, str(loaded))
+        status, _, reply = call(api, "POST", openai, {
+            "model": api.model, "messages": messages, "num_ctx": 2**31 - 1,
+        }, timeout=api.timeout)
+        expect_400(status, reply, "num_ctx", "oversized context override")
+        status, _, reply = call(api, "GET", "/api/ps")
+        expect(status == 200 and reply["models"][0]["requested_context_length"] == 1,
+               f"rejected override disturbed the loaded model: {reply}")
+    finally:
+        restored = chat(openai, max_tokens=4)
+        expect(restored["context_length"] == default["context_length"] and
+               "requested_context_length" not in restored, str(restored))
+
+
 def cors_mode(api: Api) -> str:
     """'off', 'local' or 'any', from how the server answers a preflight and a foreign origin.
 

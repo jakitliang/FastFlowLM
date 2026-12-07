@@ -125,7 +125,8 @@ public:
 
 private:
     bool ensure_model_loaded(const std::string& model_tag,
-                             const std::string& request_backend = "", std::string* refusal = nullptr);
+                             const std::string& request_backend = "", std::string* refusal = nullptr,
+                             std::optional<int> requested_context = std::nullopt);
     std::optional<json> generation_model_error(const std::string& model_tag);
     void ensure_asr_model_loaded(const std::string& model_tag);
     void ensure_embed_model_loaded(const std::string& model_tag);
@@ -156,6 +157,8 @@ private:
     std::mutex model_info_mutex;
     std::string current_model_tag = "model-faker";
     std::string loaded_backend;
+    unsigned int loaded_context_length = 0;
+    std::optional<int> loaded_requested_context;
     std::string default_model_tag;
     bool modelscope;
     bool asr;
