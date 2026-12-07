@@ -22,6 +22,7 @@ const format_name_entry FORMAT_NAMES[] = {
     {chat_format_kind::GLM_XML, "glm_xml"},
     {chat_format_kind::INKLING, "inkling"},
     {chat_format_kind::MINICPM_XML, "minicpm_xml"},
+    {chat_format_kind::LLAMA_JSON, "llama_json"},
 };
 
 bool is_call_space(char c) {
@@ -143,6 +144,10 @@ chat_format_spec chat_format_make(chat_format_kind kind, bool with_reasoning) {
             spec.tool_start = "<|tool_call_start|>";
             spec.tool_end = "<|tool_call_end|>";
             break;
+        case chat_format_kind::LLAMA_JSON:
+            spec.tool_start = "<|python_tag|>";
+            spec.tool_end = "<|eom_id|>";
+            break;
         case chat_format_kind::GEMMA4:
             // Gemma4 always reasons in its own channel, never in <think>
             spec.reasoning_start = "<|channel>thought";
@@ -235,8 +240,10 @@ chat_call_head chat_format_call_head(const chat_format_spec& spec, const std::st
     }
     static const std::vector<std::string> QWEN_XML_OPENERS = {"<function="};
     static const std::vector<std::string> HERMES_OPENERS = {"{", "["};
+    static const std::vector<std::string> LLAMA_OPENERS = {"{"};
     const std::vector<std::string>* openers = spec.kind == chat_format_kind::QWEN_XML    ? &QWEN_XML_OPENERS
                                               : spec.kind == chat_format_kind::HERMES_JSON ? &HERMES_OPENERS
+                                              : spec.kind == chat_format_kind::LLAMA_JSON   ? &LLAMA_OPENERS
                                                                                            : nullptr;
     if (openers == nullptr && spec.kind != chat_format_kind::GLM_XML) {
         return chat_call_head::CALL;

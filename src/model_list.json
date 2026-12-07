@@ -1922,6 +1922,7 @@
             "3b": {
                 "supported_platforms": ["aie2p"],
                 "name": "Llama-3.2-3B-NPU2",
+                "tools": true,
                 "url": "https://huggingface.co/FastFlowLM/Llama-3.2-3B-NPU2",
                 "file_url": "https://huggingface.co/api/models/FastFlowLM/Llama-3.2-3B-NPU2/tree/main",
                 "ms_url": "https://modelscope.cn/models/amd/Llama-3.2-3B-NPU2",

@@ -29,6 +29,7 @@ public:
     std::string generate_with_prompt(chat_meta_info_t& meta_info, lm_uniform_input_t& input, int length_limit, std::ostream& os = std::cout) override;
     std::string apply_chat_template(nlohmann::ordered_json& messages, nlohmann::ordered_json tools = nlohmann::ordered_json::object(), bool continue_final_message = false) override;
     bool supports_continue_final_message() const override { return true; }
+    bool tools_enabled() const override { return this->chat_format.kind == chat_format_kind::LLAMA_JSON; }
     bool check_using_checkpint() {
 		return false;
 	}

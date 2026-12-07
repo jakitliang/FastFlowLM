@@ -507,6 +507,51 @@ def gpt_oss_auto_tool_or_answer(api: Api) -> None:
     expect(args["city"].lower() == "paris", f"wrong city: {args!r}")
 
 
+@case
+def llama32_required_single_call(api: Api) -> None:
+    if api.model != "llama3.2:3b":
+        raise Skip("Llama 3.2 3B tool template regression")
+    body = api.body(user(TWO_CITIES_PROMPT), tools=WEATHER_TOOLS, tool_choice="required")
+    calls = expect_calls(api.ok(body), WEATHER_TOOLS)
+    expect(len(calls) == 1, f"expected only one tool call, got {calls!r}")
+
+
+@case
+def llama32_auto_round_trip(api: Api) -> None:
+    if api.model != "llama3.2:3b":
+        raise Skip("Llama 3.2 3B tool template regression")
+    messages = user(WEATHER_PROMPT)
+    calls = expect_streamed_calls(api, api.body(messages, tools=WEATHER_TOOLS), WEATHER_TOOLS)
+    expect(len(calls) == 1, f"expected one call, got {calls!r}")
+    call = calls[0]
+    expect(call["function"]["name"] == "get_weather", str(call))
+    expect(json.loads(call["function"]["arguments"])["city"].lower() == "paris", str(call))
+    messages += [
+        {"role": "assistant", "content": None, "tool_calls": calls},
+        {"role": "tool", "tool_call_id": call["id"],
+         "content": json.dumps({"temperature_c": 23, "sky": "sunny"})},
+    ]
+    answer = api.ok(api.body(messages, tools=WEATHER_TOOLS, tool_choice="none", max_tokens=128))
+    msg = flm_api.check_message_contract(answer)
+    expect(answer["finish_reason"] == "stop" and not msg.get("tool_calls") and "23" in (msg["content"] or ""),
+           f"expected an answer using the tool result: {answer!r}")
+
+
+@case
+def llama32_plain_json(api: Api) -> None:
+    if api.model != "llama3.2:3b":
+        raise Skip("Llama 3.2 3B tool template regression")
+    example = {"name": "get_weather", "parameters": {"city": "Paris"}}
+    prompt = f"Do not call any tools. Reply with this example as plain JSON only: {json.dumps(example)}"
+    answer = api.ok(api.body(user(prompt), tools=WEATHER_TOOLS, tool_choice="auto"))
+    msg = flm_api.check_message_contract(answer)
+    expect(answer["finish_reason"] == "stop" and not msg.get("tool_calls"), str(answer))
+    content = (msg["content"] or "").strip()
+    if content.startswith("```") and content.endswith("```"):
+        content = content.split("\n", 1)[1][:-3].strip()
+    expect(json.loads(content) == example, f"expected the JSON example, got {content!r}")
+
+
 CASES = flm_api.collect(globals())
 
 if __name__ == "__main__":
