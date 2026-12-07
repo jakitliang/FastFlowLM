@@ -32,6 +32,7 @@ void GPT_OSS::load_model(std::string model_path, json model_info, int default_co
 
     this->setup_tokenizer(model_path);
     this->sampler.reset();
+    this->enable_think = true;
 
     sampler_config config;
     config.top_k = 10;
@@ -176,6 +177,10 @@ bool GPT_OSS::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input, std
         templated_text = this->apply_chat_template(messages);
     }
 
+    // Native chat and CLI do not prepare the OpenAI decoding constraint.
+    if (!this->thinking_enabled() && !meta_info.constraint) {
+        meta_info.constraint = this->make_constraint(chat_constraint_request{});
+    }
     std::vector<int> tokens = this->tokenizer->encode(templated_text);
 
     this->profiler_list[TKOEN_ENCODE_TIME].stop(tokens.size());
