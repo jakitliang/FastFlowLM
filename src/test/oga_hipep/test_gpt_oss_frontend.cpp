@@ -405,7 +405,7 @@ void ReasoningEffortRejectsInvalidLevels() {
         Require(render() == std::string("Reasoning: ") + valid,
                 std::string("gpt-oss must render Reasoning: ") + valid);
     }
-    for (const char* invalid : {"bogus", "none", "minimal", "xhigh", "max", ""}) {
+    for (const char* invalid : {"bogus", "minimal", "xhigh", "max", ""}) {
         Require(!model.configure_parameter("reasoning_effort", std::string(invalid)),
                 std::string("gpt-oss must refuse ") + invalid);
         Require(render() == "Reasoning: high",
@@ -414,6 +414,11 @@ void ReasoningEffortRejectsInvalidLevels() {
     Require(model.configure_parameter("reasoning_effort", std::string("low")),
             "gpt-oss must accept low again after rejected values");
     Require(render() == "Reasoning: low", "gpt-oss must render Reasoning: low after restore");
+    model.save_request_settings();
+    Require(model.configure_parameter("reasoning_effort", std::string("none")) &&
+            !model.thinking_enabled(), "gpt-oss must turn thinking off for none");
+    model.restore_request_settings();
+    Require(model.thinking_enabled(), "gpt-oss must restore the thinking default");
 }
 
 }  // namespace

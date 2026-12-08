@@ -63,12 +63,16 @@ public:
         if (parameter_name == "reasoning_effort") {
             try {
                 const std::string effort = std::any_cast<std::string>(value);
+                if (effort == "none") {
+                    this->enable_think = false;
+                    return true;
+                }
                 if (effort == "high" || effort == "medium" || effort == "low") {
                     this->reasoning_effort = effort;
                     this->extra_context["reasoning_effort"] = this->reasoning_effort;
                     return true;
                 }
-                header_print("WARNING", "Reasoning effort must be 'low', 'medium' or 'high'!");
+                header_print("WARNING", "Reasoning effort must be 'none', 'low', 'medium' or 'high'!");
                 return false;
             }
             catch (const std::bad_any_cast&) {

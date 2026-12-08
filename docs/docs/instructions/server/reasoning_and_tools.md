@@ -304,7 +304,7 @@ On `/v1/chat/completions`, `reasoning_effort` accepts the seven OpenAI levels (`
 
 | `reasoning_effort` | On/off thinking models (Qwen3, Qwen3.5, Gemma4, MiniCPM, LFM3, …) | `gpt-oss` | `hy-memory` | `inkling-2`, `inkling-2-dflash2` |
 |---|---|---|---|---|
-| `none` | thinking off | **HTTP 400** (cannot turn reasoning off) | `no_think` | `none` |
+| `none` | thinking off | thinking off on FLM NPU; **HTTP 400** on OGA HIP EP | `no_think` | `none` |
 | `minimal` | thinking on (`low`) | `low` | `low` | `minimal` |
 | `low` | thinking on (`low`) | `low` | `low` | `low` |
 | `medium` | thinking on (`medium`) | `medium` | `high` | `medium` |
@@ -325,7 +325,7 @@ client.chat.completions.create(model="qwen3.5:9b", messages=msgs,
 
 > ℹ️ **The setting applies to its own request.** A request that doesn't mention `think` or `reasoning_effort` gets the model's default, not what an earlier request set. This holds for the `reasoning_effort` levels of GPT-OSS, Hy-Memory and Inkling-2 too.
 
-GPT-OSS defaults to thinking on. `think: false` disables its Harmony `analysis` channel even for plain chat without a response schema. On `/api/chat`, use the same top-level `think` field.
+GPT-OSS defaults to thinking on. On FLM NPU, `think: false` and `reasoning_effort: "none"` disable the Harmony `analysis` channel even for plain chat without a response schema. Both fields work at the top level of `/api/chat`; Chat Completions also accepts `reasoning: {"enabled": false}`.
 
 What changes when thinking is off:
 

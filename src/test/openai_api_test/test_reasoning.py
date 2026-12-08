@@ -143,12 +143,9 @@ def expect_stream_effort_400(s: flm_api.StreamResult, label: str) -> None:
 
 @case
 def reasoning_effort_none(api: Api) -> None:
-    """reasoning_effort "none" turns thinking off like think=false (or 400 on gpt-oss)."""
+    """reasoning_effort "none" turns thinking off like think=false."""
     body = api.body(user(PROMPT), max_tokens=128, reasoning_effort="none")
     del body["think"]
-    if is_gpt_oss(api):
-        expect_effort_400(api.post(body), "gpt-oss reasoning_effort='none'")
-        return
     msg = flm_api.check_message_contract(api.ok(body))
     if not api.always_thinks:
         expect("reasoning_content" not in msg, "reasoning_effort=none still returned reasoning_content")
@@ -191,12 +188,12 @@ def reasoning_effort_error_leaves_no_state(api: Api) -> None:
     expect_effort_400(api.post(effort_body(api, "bogus", max_tokens=64)),
                       "reasoning_effort='bogus' state check")
     if not is_gpt_oss(api):
-        # Cross-model refusal: gpt-oss + "none" must fail 400 before unloading api.model.
-        cross = effort_body(api, "none", max_tokens=64)
+        # Invalid effort must fail before loading another model.
+        cross = effort_body(api, "bogus", max_tokens=64)
         cross["model"] = "gpt-oss:20b"
         resp = api.post(cross)
         if resp.status != 404:
-            expect_effort_400(resp, "cross-model gpt-oss reasoning_effort='none'")
+            expect_effort_400(resp, "cross-model gpt-oss reasoning_effort='bogus'")
             expect(loaded_models(api) == loaded_before,
                    f"refused cross-model request changed loaded model: {loaded_before!r} -> {loaded_models(api)!r}")
     after = flm_api.check_message_contract(api.ok(default))
@@ -222,23 +219,27 @@ def gpt_oss_thinking_default_is_restored(api: Api) -> None:
         raise Skip("GPT-OSS 20B defaults to thinking on")
     messages = user(PROMPT)
     body = api.body(messages, think=False, max_tokens=128)
-    native = api.post({
-        "model": api.model, "messages": messages, "think": False,
-        "options": {"num_predict": 128, "top_k": 1, "temperature": 0.0},
-    }, url=api.url.replace("/v1/chat/completions", "/api/chat"))
-    expect(native.status == 200 and "error" not in native.body, f"native chat failed: {native.body!r}")
-    msg = native.body["message"]
-    expect("analysis<|message|>" not in msg["content"] and "reasoning_content" not in msg,
-           f"native chat exposed reasoning: {msg!r}")
-    _, final_marker, answer = msg["content"].partition("<|channel|>final<|message|>")
-    expect(final_marker and answer.split("<|", 1)[0].strip(), f"native chat did not answer: {msg!r}")
-
-    off = flm_api.check_message_contract(api.ok(body))
-    expect("reasoning_content" not in off and off["content"].strip(), f"thinking-off reply: {off!r}")
     del body["think"]
-    body["max_tokens"] = THINK_BUDGET
-    default = flm_api.check_message_contract(api.ok(body))
-    expect(bool(default.get("reasoning_content")), "omitting think after think=false did not restore thinking")
+    for fields in ({"think": False}, {"reasoning_effort": "none"}, {"reasoning": {"enabled": False}}):
+        off = flm_api.check_message_contract(api.ok({**body, **fields}))
+        expect("reasoning_content" not in off and off["content"].strip(), f"{fields}: {off!r}")
+        folded = flm_api.check_stream_contract(api.ok_stream({**body, **fields}), include_usage=False)
+        expect(not folded.reasoning and folded.content.strip(), f"{fields}: expected only a final answer")
+
+    for fields in ({"think": False}, {"reasoning_effort": "none"}):
+        native = api.post({
+            "model": api.model, "messages": messages, **fields,
+            "options": {"num_predict": 128, "top_k": 1, "temperature": 0.0},
+        }, url=api.url.replace("/v1/chat/completions", "/api/chat"))
+        expect(native.status == 200 and "error" not in native.body, f"native chat failed: {native.body!r}")
+        msg = native.body["message"]
+        expect("analysis<|message|>" not in msg["content"] and "reasoning_content" not in msg,
+               f"native chat exposed reasoning: {msg!r}")
+        _, final_marker, answer = msg["content"].partition("<|channel|>final<|message|>")
+        expect(final_marker and answer.split("<|", 1)[0].strip(), f"native chat did not answer: {msg!r}")
+
+    default = flm_api.check_message_contract(api.ok({**body, "max_tokens": THINK_BUDGET}))
+    expect(bool(default.get("reasoning_content")), "omitting the switch did not restore thinking")
 
 
 def reads_nested_switch(api: Api) -> bool:
@@ -533,14 +534,8 @@ def openrouter_errors(api: Api) -> None:
             expect(err["type"] == "invalid_request_error" and err["param"] == param, repr(err))
             if stream:
                 expect(not result.chunks, "unexpected SSE before validation")
-    # A native `none` as well makes this safe to run even on an older server:
-    # gpt-oss refuses it before loading. The alias must keep its original error path.
-    cross = {**default, "model": "gpt-oss:20b", "reasoning": {"enabled": False}, "reasoning_effort": "none"}
-    resp = api.post(cross)
-    if resp.status != 404:  # the catalog can omit the model on unsupported hardware
-        expect(resp.status == 400 and resp.body["error"]["param"] == "reasoning.enabled", repr(resp.body))
-        expect("reasoning.enabled" in resp.error_message(), resp.error_message())
-    malformed = api.stream({**cross, "reasoning": {"enabled": "false"}})
+    cross = {**default, "model": "gpt-oss:20b", "reasoning": {"enabled": "false"}}
+    malformed = api.stream(cross)
     expect(malformed.status == 400 and not malformed.chunks and
            malformed.error["error"]["param"] == "reasoning.enabled", repr(malformed.error))
     expect(loaded_models(api) == resident, "invalid reasoning changed the resident model")

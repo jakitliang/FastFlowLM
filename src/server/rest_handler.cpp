@@ -1867,7 +1867,11 @@ json RestHandler::model_inventory(std::string_view target) {
                 {"context_window_override", caps.completion && supports_context_override(info)}
             };
             const auto family = details.value("family", std::string());
-            if (family == "gpt-oss") metadata["reasoning_effort"] = {"low", "medium", "high"};
+            if (family == "gpt-oss") {
+                metadata["reasoning_effort"] = {"low", "medium", "high"};
+                if (details.value("think_toggleable", false))
+                    metadata["reasoning_effort"].insert(metadata["reasoning_effort"].begin(), "none");
+            }
             else if (family == "hy-memory") metadata["reasoning_effort"] = {"low", "high"};
             if (installed) {
                 if (const auto limit = model_position_limit(supported_models.get_load_path(tag)))
@@ -2053,9 +2057,9 @@ RestHandler::Target RestHandler::warm_chat_target(const json& request) {
     return Target::exclusive;
 }
 
-static bool resolve_chat_reasoning_effort(const json& request, bool is_inkling, bool is_gpt_oss,
+static bool resolve_chat_reasoning_effort(const json& request, bool is_inkling,
                                           bool is_hy_memory, std::optional<std::string>& resolved_effort,
-                                          std::string& error, const std::string& effort_param);
+                                          std::string& error);
 
 namespace {
 struct ChatPreflight {
@@ -2111,12 +2115,16 @@ bool catalog_family_checks(const json& request, const nlohmann::json& info, cons
     const std::string family = info.contains("details") && info["details"].is_object()
         ? info["details"].value("family", std::string()) : std::string();
     const bool is_inkling = (family == "inkling-2" || family == "inkling-2-dflash2");
-    const bool is_gpt_oss = (family == "gpt-oss");
     const bool is_hy_memory = (family == "hy-memory");
     std::optional<std::string> resolved_effort;
-    if (!resolve_chat_reasoning_effort(request, is_inkling, is_gpt_oss, is_hy_memory, resolved_effort,
-                                       error_message, effort_param)) {
+    if (!resolve_chat_reasoning_effort(request, is_inkling, is_hy_memory, resolved_effort, error_message)) {
         error_param = effort_param;
+        return false;
+    }
+    if (family == "gpt-oss" && resolved_effort == "none" &&
+        !info.at("details").value("think_toggleable", false)) {
+        error_param = effort_param;
+        error_message = effort_param + " cannot disable reasoning on this GPT-OSS package";
         return false;
     }
     const auto reasoning = request.find("reasoning");
@@ -2198,7 +2206,7 @@ bool RestHandler::evaluate_auto_route(
             std::optional<std::string> eff;
             std::string err_msg;
             const auto& raw_eff = request.at("reasoning_effort").get_ref<const std::string&>();
-            if (!resolve_chat_reasoning_effort(request, false, false, true, eff, err_msg, effort_param) &&
+            if (!resolve_chat_reasoning_effort(request, false, true, eff, err_msg) &&
                 !Inkling2::valid_effort(raw_eff)) {
                 out.error_json = openai_error_json({400, "invalid_request_error", err_msg, effort_param, std::nullopt});
                 on_complete(std::move(out), false);
@@ -2637,11 +2645,11 @@ void RestHandler::handle_openai_chat_completion(json request,
 
 /// \brief Validate and resolve `reasoning_effort` for a Chat Completions request.
 /// \note Inkling-2 accepts all seven OpenAI levels verbatim plus numeric strings in [0, 0.99];
-///       gpt-oss rejects "none"; Hy-Memory also takes its own "no_think"; every other model
+///       Hy-Memory also takes its own "no_think"; every other model
 ///       receives the four canonical FLM levels.
-static bool resolve_chat_reasoning_effort(const json& request, bool is_inkling, bool is_gpt_oss,
+static bool resolve_chat_reasoning_effort(const json& request, bool is_inkling,
                                           bool is_hy_memory, std::optional<std::string>& resolved_effort,
-                                          std::string& error, const std::string& effort_param) {
+                                          std::string& error) {
     resolved_effort.reset();
     std::optional<std::string> canonical;
     if (!chat_reasoning_effort_from_openai(request, canonical, error, is_hy_memory)) {
@@ -2658,11 +2666,6 @@ static bool resolve_chat_reasoning_effort(const json& request, bool is_inkling, 
     if (is_inkling) {
         resolved_effort = request.at("reasoning_effort").get<std::string>();
         return true;
-    }
-    if (is_gpt_oss && *canonical == "none") {
-        error = effort_param + (effort_param == "reasoning.enabled" ? " false" : " \"none\"") +
-                " is not supported by gpt-oss (use \"low\", \"medium\", or \"high\")";
-        return false;
     }
     resolved_effort = std::move(canonical);
     return true;
@@ -2749,7 +2752,7 @@ json RestHandler::prompt_diagnostic(std::string_view path, const json& request) 
     if (!continue_request_from_openai(request, *msgs, constraint, continued, error))
         return make_error(400, error, "continue_final_message");
     std::optional<std::string> effort;
-    if (!resolve_chat_reasoning_effort(request, false, false, false, effort, error, "reasoning_effort"))
+    if (!resolve_chat_reasoning_effort(request, false, false, effort, error))
         return make_error(400, error, "reasoning_effort");
     if (has_value(request, "think") && !request.at("think").is_boolean())
         return make_error(400, "Expected a boolean", "think");
@@ -2865,13 +2868,11 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& protocol_sink,
         // Validate reasoning_effort against the selected catalog family before loading can
         // download a model or unload the currently loaded engine.
         bool pre_is_inkling = false;
-        bool pre_is_gpt_oss = false;
         bool pre_is_hy_memory = false;
         bool pre_reads_template_think = false;
         if (model == "model-faker") {
             auto* current = chat_models[last_chat] ? chat_models[last_chat]->engine.get() : nullptr;
             pre_is_inkling = dynamic_cast<Inkling2*>(current) != nullptr;
-            pre_is_gpt_oss = dynamic_cast<GPT_OSS*>(current) != nullptr;
             pre_is_hy_memory = dynamic_cast<HyMemory*>(current) != nullptr;
             pre_reads_template_think = dynamic_cast<Qwen3*>(current) != nullptr ||
                                        dynamic_cast<Qwen3_5VL*>(current) != nullptr ||
@@ -2882,7 +2883,6 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& protocol_sink,
             const std::string family = info.contains("details") && info["details"].is_object()
                 ? info["details"].value("family", std::string()) : std::string();
             pre_is_inkling = (family == "inkling-2" || family == "inkling-2-dflash2");
-            pre_is_gpt_oss = (family == "gpt-oss");
             pre_is_hy_memory = (family == "hy-memory");
             pre_reads_template_think = (family == "qwen3" || family == "qwen3.5" || family == "qwen3.5-dflash2" ||
                                         family == "minicpm5" || family == "qwen4");
@@ -2901,8 +2901,8 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& protocol_sink,
         }
         std::optional<std::string> resolved_effort;
         std::string effort_error;
-        if (!resolve_chat_reasoning_effort(request, pre_is_inkling, pre_is_gpt_oss, pre_is_hy_memory, resolved_effort,
-                                           effort_error, effort_param)) {
+        if (!resolve_chat_reasoning_effort(request, pre_is_inkling, pre_is_hy_memory, resolved_effort,
+                                           effort_error)) {
             bad_request(effort_error, effort_param);
             return;
         }
@@ -3001,10 +3001,9 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& protocol_sink,
         }
         // Recheck against the loaded frontend in case a pull changed the selected catalog entry.
         const bool is_inkling = dynamic_cast<Inkling2*>(auto_chat_engine.get()) != nullptr;
-        const bool is_gpt_oss = dynamic_cast<GPT_OSS*>(auto_chat_engine.get()) != nullptr;
         const bool is_hy_memory = dynamic_cast<HyMemory*>(auto_chat_engine.get()) != nullptr;
-        if (!resolve_chat_reasoning_effort(request, is_inkling, is_gpt_oss, is_hy_memory, resolved_effort,
-                                           effort_error, effort_param)) {
+        if (!resolve_chat_reasoning_effort(request, is_inkling, is_hy_memory, resolved_effort,
+                                           effort_error)) {
             bad_request(effort_error, effort_param);
             return;
         }
