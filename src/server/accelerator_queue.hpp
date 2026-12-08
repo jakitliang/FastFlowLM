@@ -59,6 +59,14 @@ public:
         reserve(Target::exclusive);
         return true;
     }
+    // Maintenance may run beside work on the other device, but never ahead of
+    // an older waiter for this device (including an exclusive waiter).
+    bool try_acquire_idle(Target target) {
+        std::lock_guard lock(mutex_);
+        if (blocked_ & mask(target)) return false;
+        reserve(target);
+        return true;
+    }
     // A pending socket has no lease. Cancellation of an active socket signals its
     // generator but does not make its device available to another request.
     void cancel(const void* key) { dispatch(Target::exclusive, key); }

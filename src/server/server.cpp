@@ -713,6 +713,22 @@ void WebServer::start() {
     workers_ = std::make_unique<net::thread_pool>(std::max<size_t>(2, io_thread_count_));
     running = true;
     do_accept();
+    if (idle_maintenance_) {
+        idle_worker_ = std::jthread([this](std::stop_token stop) {
+            std::mutex mutex;
+            std::condition_variable_any wake;
+            std::unique_lock lock(mutex);
+            while (!stop.stop_requested()) {
+                wake.wait_for(lock, stop, std::chrono::milliseconds(100), [] { return false; });
+                if (stop.stop_requested()) break;
+                try {
+                    idle_maintenance_(npu_request_coordinator_);
+                } catch (const std::exception& e) {
+                    header_print("ERROR", "Model idle maintenance failed: " << e.what());
+                }
+            }
+        });
+    }
     
     // Run the I/O service on multiple threads for better concurrency
     for (size_t i = 0; i < io_thread_count_; ++i) {
@@ -742,6 +758,7 @@ void WebServer::stop() {
         std::lock_guard lock(sessions_mutex_);
         if (!running.exchange(false)) return;
     }
+    idle_worker_.request_stop();
     net::post(accept_strand_, [this] {
         beast::error_code ignored;
         acceptor.close(ignored);
@@ -754,6 +771,7 @@ void WebServer::stop() {
         }
         for (const auto& session : sessions) session->close_connection();
     });
+    if (idle_worker_.joinable()) idle_worker_.join();
     // Keep processing socket completions until even the last waiting producer returns.
     workers_->join();
     turn_workers_.join();

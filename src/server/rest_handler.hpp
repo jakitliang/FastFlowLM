@@ -37,6 +37,7 @@ using json = nlohmann::ordered_json;
 
 // Forward declaration
 struct CancellationToken;
+class AcceleratorRequestCompletionGuard;
 class chat_sink;
 
 ///@brief Stream callback type for sending streaming responses
@@ -129,6 +130,7 @@ public:
                              std::shared_ptr<CancellationToken> cancellation_token = nullptr);
     /// Called under admission, outside an exclusive turn. Inspects published records only.
     Target warm_chat_target(const json& request);
+    void expire_idle_chat(AcceleratorRequestCoordinator& coordinator);
     void handle_openai_chat_completion(json request,
                                       std::function<void(const json&)> send_response,
                                       StreamResponseCallback send_streaming_response,
@@ -163,6 +165,10 @@ public:
         std::shared_ptr<CancellationToken> cancellation_token = nullptr);
 
 private:
+    struct IdleDeadline {
+        std::chrono::steady_clock::time_point steady;
+        std::chrono::system_clock::time_point wall;
+    };
     struct DiagnosticFrontend {
         std::mutex mutex; // the private tokenizer and template have mutable working storage
         std::unique_ptr<AutoModel> renderer;
@@ -176,6 +182,7 @@ private:
         std::string tag;
         json ps_entry;
         std::optional<int> requested_context;
+        std::optional<IdleDeadline> idle_deadline;
         int prefill_chunk = -1;
         bool positional_tool_results = false;
         bool active_tool_reasoning = false;
@@ -188,8 +195,12 @@ private:
                              const std::string& request_backend = "", std::string* refusal = nullptr,
                              bool allow_pull = true, int* refusal_status = nullptr,
                              bool promote_default = true, std::optional<int> requested_context = std::nullopt);
-    std::string current_chat_tag() const;
+    std::string current_chat_tag();
     void evict_chat(std::size_t index);
+    AcceleratorRequestCompletionGuard track_chat_request(ChatModel& record, std::chrono::milliseconds duration);
+    static IdleDeadline chat_deadline(std::chrono::milliseconds duration);
+    bool handle_unload_request(const json& request, std::chrono::milliseconds duration, const char* input,
+                               const std::function<void(const json&)>& send_response);
     std::optional<json> generation_model_error(const std::string& model_tag);
     std::optional<json> chat_model_error(const std::string& model_tag);
     nlohmann::json build_auto_model_inventory_row();

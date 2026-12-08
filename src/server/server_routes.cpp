@@ -34,6 +34,9 @@ std::unique_ptr<WebServer> create_lm_server(model_list& models, ModelDownloader&
         [host_ptr](std::function<void()> task) { return host_ptr->post_turn_work(std::move(task)); },
     });
     server->set_chat_classifier([rest_handler](const json& body) { return rest_handler->warm_chat_target(body); });
+    server->set_idle_maintenance([rest_handler](AcceleratorRequestCoordinator& coordinator) {
+        rest_handler->expire_idle_chat(coordinator);
+    });
     if (args.auto_model) {
         server->set_chat_prepare([rest_handler](WebServer::ChatRequestState& chat,
                                                 const std::shared_ptr<CancellationToken>& token,

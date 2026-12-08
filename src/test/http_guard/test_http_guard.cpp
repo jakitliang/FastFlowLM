@@ -307,6 +307,26 @@ void test_route_path() {
     CHECK(model_detail_id("/v1/models/").empty());
 }
 
+void test_idle_maintenance_admission() {
+    using Queue = AcceleratorRequestCoordinator;
+    using Target = Queue::Target;
+    Queue queue([](Queue::Task task) { task(); });
+    int waiter = 0;
+    CHECK(queue.try_acquire_idle(Target::gpu));
+    CHECK(!queue.try_acquire_idle(Target::gpu));
+    CHECK(queue.try_acquire_idle(Target::npu));
+    CHECK(queue.status().active == 2);
+    queue.complete(Target::npu);
+    CHECK(queue.admit(&waiter, [] { return Target::exclusive; }, [](Target, bool) {}) ==
+          Queue::Admission::queued);
+    CHECK(!queue.try_acquire_idle(Target::npu));
+    queue.complete(Target::gpu);
+    CHECK(!queue.try_acquire_idle(Target::npu));
+    CHECK(!queue.try_acquire_idle(Target::gpu));
+    queue.complete(Target::exclusive);
+    CHECK(queue.status().active == 0 && queue.status().queued == 0);
+}
+
 /// Every POST route whose handler runs the model must be in requires_npu_access, so it takes the
 /// NPU lock or queue. A handler in the route table that this test does not know must be classified here.
 void test_engine_routes_take_npu_queue() {
@@ -602,6 +622,7 @@ int main() {
     test_exclusive_queue_drains_once();
     test_failed_lookup_falls_back_to_exclusive();
     test_try_acquire_exclusive_and_busy_state();
+    test_idle_maintenance_admission();
     test_route_path();
     test_engine_routes_take_npu_queue();
     test_origins();

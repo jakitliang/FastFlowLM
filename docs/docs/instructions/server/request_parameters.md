@@ -23,9 +23,24 @@ This page says what FLM does with the fields of a `/v1/chat/completions` or `/v1
 - [Completion response shape](#completion-response-shape)
 - [Continuing an Assistant Message (`continue_final_message`)](#-continuing-an-assistant-message-continue_final_message)
 - [Fields FLM Doesn't Know](#-fields-flm-doesnt-know)
+- [Model idle timeout (`keep_alive`)](#model-idle-timeout-keep_alive)
 - [Long Prompts: Prefill Chunking](#-long-prompts-prefill-chunking)
 
 ---
+
+## Model idle timeout (`keep_alive`)
+
+Each resident chat model has its own idle deadline. The default is **5 minutes**; the countdown starts when the request finishes, after the final streaming write. Omitting `keep_alive` restores the default for that model. After unloading, name the model to load it again; its in-memory prompt cache is not retained.
+
+Set `keep_alive` at the top level of `/api/chat`, `/api/generate`, `/v1/chat/completions`, or `/v1/completions`:
+
+| Value | Effect |
+|---|---|
+| `300`, `"30s"`, `"5m"`, `"1h30m"` | Unload after this idle period. Numbers are seconds; strings use `h`, `m`, `s`, or `ms`. |
+| `0` | Unload when the request finishes. On `/api/chat` and `/api/generate`, omit `messages` or `prompt` (or send `[]` or `""`) to unload without inference. An omitted model means the current default resident. |
+| `-1` or `"-1s"` | Disable idle expiry until the next request uses that model. This does not prevent replacement or memory-pressure eviction. |
+
+`GET /api/ps` lists actual residents only and reports `expires_at` as a UTC timestamp, or `null` when there is no deadline (such as during generation or while pinned). Checking status does not extend the deadline. The model idle timeout is separate from HTTP connection keep-alive and does not apply to embedding, transcription, or decision sidecars. Responses and Anthropic Messages use the default idle timeout and do not expose this extension.
 
 ## 🎚️ Sampling Fields
 

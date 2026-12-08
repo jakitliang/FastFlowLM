@@ -23,6 +23,7 @@
 #include <atomic>
 #include <chrono>
 #include <thread>
+#include <condition_variable>
 #include <vector>
 #include <future>
 #include <optional>
@@ -154,6 +155,9 @@ public:
     AcceleratorRequestCoordinator::BusyState accelerator_busy_state() const { return npu_request_coordinator_.busy_state(); }
     bool try_acquire_decision_turn() { return npu_request_coordinator_.try_acquire_exclusive(); }
     void release_decision_turn() { npu_request_coordinator_.complete(AcceleratorRequestCoordinator::Target::exclusive); }
+    void set_idle_maintenance(std::function<void(AcceleratorRequestCoordinator&)> task) {
+        idle_maintenance_ = std::move(task);
+    }
     bool post_turn_work(std::function<void()> task) {
         if (!running) return false;
         auto executor = net::prefer(turn_workers_.get_executor(), net::execution::outstanding_work.tracked);
@@ -230,6 +234,8 @@ private:
     std::map<HttpSession*, std::weak_ptr<HttpSession>> sessions_;
     std::vector<std::thread> io_threads_;
     AcceleratorRequestCoordinator npu_request_coordinator_;
+    std::function<void(AcceleratorRequestCoordinator&)> idle_maintenance_;
+    std::jthread idle_worker_;
     std::function<AcceleratorRequestCoordinator::Target(const json&)> classify_chat_;
     ChatPrepare prepare_chat_;
     // Friend declaration for HttpSession to access private members
