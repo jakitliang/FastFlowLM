@@ -81,14 +81,15 @@ WEATHER_TOOL = {
 }
 
 
-def listing(api: Api) -> list[dict[str, Any]]:
-    url = api.url.removesuffix("/chat/completions") + "/models"
+def listing(api: Api, query: str = "") -> list[dict[str, Any]]:
+    url = api.url.removesuffix("/chat/completions") + "/models" + query
     with urllib.request.urlopen(url, timeout=api.timeout) as reply:
         expect(reply.status == 200, f"/v1/models: expected HTTP 200, got {reply.status}")
         body = json.load(reply)
     expect(body.get("object") == "list" and isinstance(body.get("data"), list),
            f"unexpected models envelope: {str(body)[:200]}")
-    expect(len(body["data"]) > 0, "/v1/models lists no model")
+    if not query:
+        expect(len(body["data"]) > 0, "/v1/models lists no model")
     return body["data"]
 
 
@@ -98,6 +99,27 @@ def entry_of(api: Api, model: str) -> dict[str, Any] | None:
 
 def strings(value: Any) -> bool:
     return isinstance(value, list) and all(isinstance(item, str) for item in value)
+
+
+@case
+def chatbox_discovery_preserves_upstream_inventory(api: Api) -> None:
+    normal = listing(api)
+    expect(all("flm" not in row for row in normal), "legacy fields must be opt-in")
+    installed = {row["id"]: row for row in normal if row.get("installed") is True}
+    compat = listing(api, "?installed=true&include=capabilities")
+    expect({row["id"] for row in compat} == set(installed), "installed filter disagrees with inventory")
+    metadata_rows = listing(api, "?include=capabilities")
+    expect({row["id"] for row in metadata_rows} == {row["id"] for row in normal},
+           "capability query unexpectedly filtered inventory")
+    for row in metadata_rows:
+        if row["id"] == "auto":
+            continue
+        metadata = row.get("flm")
+        expect(isinstance(metadata, dict), f"{row['id']}: missing Chatbox metadata")
+        for field, capability in (("audio", "audio"), ("vlm", "vision"), ("tools", "tools")):
+            expect(metadata.get(field) is (capability in row["capabilities"]), f"{row['id']}: {field}")
+        expect(type(metadata.get("context_window_override")) is bool, f"{row['id']}: missing context control")
+    expect(all("flm" in row for row in compat), "installed listing missing compatibility metadata")
 
 
 @case

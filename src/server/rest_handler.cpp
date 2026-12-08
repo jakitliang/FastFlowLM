@@ -34,6 +34,7 @@
 #include <cctype>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
 #include "AutoModel/context_length.hpp"
 #include "AutoModel/modeling_gpt_oss.hpp"
 #include "AutoModel/modeling_hy_memory.hpp"
@@ -791,9 +792,68 @@ void RestHandler::evict_chat(std::size_t index) {
     // Release accelerator resources outside the inventory lock.
 }
 
+namespace {
+class ContextRequestError : public std::invalid_argument {
+public:
+    using std::invalid_argument::invalid_argument;
+};
+
+std::optional<int> context_integer(const json& value) {
+    if (value.is_number_unsigned()) {
+        const auto n = value.get<std::uint64_t>();
+        if (n > 0 && n <= std::numeric_limits<int>::max()) return static_cast<int>(n);
+    } else if (value.is_number_integer()) {
+        const auto n = value.get<std::int64_t>();
+        if (n > 0 && n <= std::numeric_limits<int>::max()) return static_cast<int>(n);
+    }
+    return std::nullopt;
+}
+
+std::optional<int> parse_num_ctx(const json& fields) {
+    const auto it = fields.find("num_ctx");
+    if (it == fields.end()) return std::nullopt;
+    if (auto value = context_integer(*it)) return value;
+    throw ContextRequestError("num_ctx must be a positive integer no greater than 2147483647.");
+}
+
+bool supports_context_override(const json& model) {
+    return !flm::is_single_turn(model);
+}
+
+std::optional<int> model_position_limit(const std::filesystem::path& path) {
+    std::ifstream input(path / "config.json");
+    if (!input) return std::nullopt;
+    const auto config = json::parse(input, nullptr, false);
+    const auto limit = [](const json& section) -> std::optional<int> {
+        const auto it = section.find("max_position_embeddings");
+        return it == section.end() ? std::nullopt : context_integer(*it);
+    };
+    if (const auto it = config.find("text_config"); it != config.end()) {
+        if (auto value = limit(*it)) return value;
+    }
+    return limit(config);
+}
+
+int context_override_for(const ModelLoadPlan& plan, const std::filesystem::path& path,
+                         int server_context, int requested) {
+    if (!supports_context_override(plan.info))
+        throw ContextRequestError("This model has a fixed context length.");
+    auto limit = std::max(flm::context_length_for(plan.info, -1), static_cast<long long>(server_context));
+    if (auto declared = model_position_limit(path)) limit = *declared;
+    const auto backend_limit = flm::backend::BackendRegistry::instance()
+        .traits(plan.family, plan.selection.backend, plan.selection.provider).max_context_length;
+    if (backend_limit != 0) limit = std::min<long long>(limit, backend_limit);
+    if (requested > limit)
+        throw ContextRequestError("Requested context exceeds the supported limit of " +
+                                  std::to_string(limit) + " tokens.");
+    return static_cast<int>(std::min<long long>(std::max(requested, 512), limit));
+}
+} // namespace
+
 RestHandler::ChatModel* RestHandler::ensure_model_loaded(const std::string& model_tag,
                                       const std::string& request_backend, std::string* refusal,
-                                      bool allow_pull, int* refusal_status, bool promote_default) {
+                                      bool allow_pull, int* refusal_status, bool promote_default,
+                                      std::optional<int> requested_context) {
     if (auto error = generation_model_error(model_tag)) {
         header_print("ERROR", (*error)["error"]["message"].get<std::string>());
         return nullptr;
@@ -802,6 +862,13 @@ RestHandler::ChatModel* RestHandler::ensure_model_loaded(const std::string& mode
     // Nothing was chosen, so there is nothing to load; succeed only if a
     // model is in fact loaded.
     if (model_tag == "model-faker") {
+        if (requested_context) {
+            const auto* current = chat_models[last_chat].get();
+            if (!current) throw ContextRequestError("Select a model before setting num_ctx.");
+            const auto tag = current->tag;
+            return ensure_model_loaded(tag, request_backend, refusal, allow_pull,
+                                       refusal_status, promote_default, requested_context);
+        }
         return chat_models[last_chat].get();
     }
 
@@ -813,7 +880,8 @@ RestHandler::ChatModel* RestHandler::ensure_model_loaded(const std::string& mode
             auto index = slot();
             auto* existing = chat_models[index].get();
             if (!existing || existing->tag != plan.tag || existing->selection.backend != plan.selection.backend ||
-                existing->selection.provider != plan.selection.provider) return nullptr;
+                existing->selection.provider != plan.selection.provider ||
+                existing->requested_context != requested_context) return nullptr;
             if (promote_default) {
                 std::lock_guard lock(model_info_mutex); // /health and prompt diagnostics read it concurrently
                 last_chat = index;
@@ -821,6 +889,8 @@ RestHandler::ChatModel* RestHandler::ensure_model_loaded(const std::string& mode
             return existing;
         };
         if (auto* existing = hit()) return existing;
+        if (requested_context && !supports_context_override(plan.info))
+            throw ContextRequestError("This model has a fixed context length.");
 
         // Auto-routed requests never download models: recheck local Ready status BEFORE
         // preparing a device, evicting any warm peer, or setting model_loading_.
@@ -871,6 +941,8 @@ RestHandler::ChatModel* RestHandler::ensure_model_loaded(const std::string& mode
                 throw std::runtime_error(plan.tag + " is incompatible with this version of FastFlowLM");
         }
         const auto path = supported_models.get_load_path(plan.tag);
+        const int load_context = requested_context
+            ? context_override_for(plan, path, ctx_length, *requested_context) : ctx_length;
         const int chunk = prefill_chunk_len_arg != -1 ? prefill_chunk_len_arg : plan.info.at("max_prefill_len").get<int>();
 
         const auto index = slot(), peer = 1 - index;
@@ -880,7 +952,7 @@ RestHandler::ChatModel* RestHandler::ensure_model_loaded(const std::string& mode
         if (max_loaded_models == 2) {
             if (provider == flm::backend::kBuiltinProviderId && plan.selection.provider == flm::backend::kBuiltinProviderId &&
                 !flm::backend::device_for_backend(plan.selection.backend).empty() &&
-                ctx_length <= plan.info.value("default_context_length", 0) && prefix_slots == -1 &&
+                load_context <= plan.info.value("default_context_length", 0) && prefix_slots == -1 &&
                 prefix_cache_mb == -1 && prefix_min_gain == -1 && prefill_chunk_len_arg == -1) {
                 const auto estimates = plan.info.find("residency_peak_mib");
                 if (estimates != plan.info.end() && estimates->is_object()) {
@@ -892,6 +964,7 @@ RestHandler::ChatModel* RestHandler::ensure_model_loaded(const std::string& mode
         // Parse catalog fields before any eviction. Publish nothing until the engine is ready.
         auto record = std::make_unique<ChatModel>();
         record->tag = plan.tag;
+        record->requested_context = requested_context;
         record->selection = plan.selection;
         record->prefill_chunk = chunk;
         record->positional_tool_results = plan.info.value("positional_tool_results", false);
@@ -914,7 +987,7 @@ RestHandler::ChatModel* RestHandler::ensure_model_loaded(const std::string& mode
             engine->configure_parameter("img_pre_resize", img_pre_resize);
             engine->set_prefix_limits(prefix_cache_mb, prefix_slots, prefix_min_gain);
             const auto start = std::chrono::steady_clock::now();
-            engine->load_model(path, plan.info, ctx_length, preemption, plan.selection.backend);
+            engine->load_model(path, plan.info, load_context, preemption, plan.selection.backend);
             report_load_time(start);
             return engine;
         };
@@ -923,6 +996,11 @@ RestHandler::ChatModel* RestHandler::ensure_model_loaded(const std::string& mode
             evict_chat(peer);
         });
         record->engine->save_request_settings();
+        const auto actual_context = record->engine->get_max_length();
+        if (requested_context && actual_context < static_cast<unsigned int>(*requested_context))
+            throw ContextRequestError("The model backend cannot load the requested context length.");
+        record->ps_entry["context_length"] = actual_context;
+        if (requested_context) record->ps_entry["requested_context_length"] = *requested_context;
         const auto id = record->engine->backend_id();
         record->calibrated = peak && id == plan.selection.backend;
         record->positional_tool_results = record->positional_tool_results && id == flm::backend::kOgaHipepBackendId;
@@ -953,6 +1031,8 @@ RestHandler::ChatModel* RestHandler::ensure_model_loaded(const std::string& mode
         last_chat = index;
         chat_models[index] = std::move(record);
         return chat_models[index].get();
+    } catch (const ContextRequestError&) {
+        throw;
     } catch (const flm::backend::NpuUnavailable& e) {
         if (refusal) *refusal = flm::backend::kNoNpuDevice;
         header_print("ERROR", "Failed to load model: " + std::string(e.what()));
@@ -1446,6 +1526,7 @@ void RestHandler::handle_chat(const json& request,
         std::string model = request.value("model", current_chat_tag());
         const std::string request_backend = request.value("backend", std::string());
         json options = request.value("options", json::object());
+        const auto requested_context = parse_num_ctx(options);
         int length_limit = options.value("num_predict", 4096);
 
         auto load_start_time = time_utils::now();
@@ -1454,7 +1535,7 @@ void RestHandler::handle_chat(const json& request,
             return;
         }
         std::string refusal;
-        auto* chat = ensure_model_loaded(model, request_backend, &refusal);
+        auto* chat = ensure_model_loaded(model, request_backend, &refusal, true, nullptr, true, requested_context);
         if (!chat) {
             send_response(OllamaErrorResponse(ModelLoadFailedResponse(model, refusal)));
             return;
@@ -1563,6 +1644,9 @@ void RestHandler::handle_chat(const json& request,
             // std::cout << "history: " << history.first << std::endl;
             auto_chat_engine->clear_context();
         }
+    } catch (const ContextRequestError& e) {
+        send_response(OllamaErrorResponse(flm::error_model::make_error(
+            400, std::string("options.num_ctx: ") + e.what(), "options.num_ctx")));
     } catch (const std::exception& e) {
         json error_response = ExceptionResponse(e);
         send_response(error_response);
@@ -1740,6 +1824,7 @@ json RestHandler::model_inventory(std::string_view target) {
     const auto raw_id = flm::http_guard::model_detail_id(flm::http_guard::route_path(target));
     const auto id = raw_id.empty() ? raw_id : supported_models.rectify_model_tag(raw_id);
     bool installed_only = false;
+    bool include_capabilities = false;
     auto q = target.find('?');
     if (q != target.npos) {
         auto query = target.substr(q + 1);
@@ -1748,6 +1833,7 @@ json RestHandler::model_inventory(std::string_view target) {
             const auto field = query.substr(0, end);
             if (field == "installed=true") installed_only = true;
             else if (field == "installed=false") installed_only = false;
+            else if (field == "include=capabilities") include_capabilities = true;
             else if (field == "installed" || field.starts_with("installed="))
                 return flm::error_model::make_error(400, "installed must be true or false", "installed");
             if (end == query.npos) break;
@@ -1769,6 +1855,26 @@ json RestHandler::model_inventory(std::string_view target) {
             // A partial, malformed, or vanished package is not usable. Keep the other entries visible.
         }
         row["installed"] = installed;
+        if (include_capabilities && (installed || !installed_only)) {
+            const auto info = supported_models.get_model_info(tag).second;
+            const auto caps = model_list::capabilities_of(info, ctx_length);
+            const auto& details = info.at("details");
+            json metadata = {
+                {"audio", caps.audio},
+                {"vlm", caps.vision},
+                {"tools", caps.tools},
+                {"think", details.value("think_toggleable", false)},
+                {"context_window_override", caps.completion && supports_context_override(info)}
+            };
+            const auto family = details.value("family", std::string());
+            if (family == "gpt-oss") metadata["reasoning_effort"] = {"low", "medium", "high"};
+            else if (family == "hy-memory") metadata["reasoning_effort"] = {"low", "high"};
+            if (installed) {
+                if (const auto limit = model_position_limit(supported_models.get_load_path(tag)))
+                    metadata["max_position_embeddings"] = *limit;
+            }
+            row["flm"] = std::move(metadata);
+        }
         if (!id.empty()) return row;
     }
     if (!raw_id.empty()) return UnknownModelResponse(raw_id);
@@ -1924,14 +2030,16 @@ void RestHandler::handle_create(const json& request,
 
 RestHandler::Target RestHandler::warm_chat_target(const json& request) {
     const auto model = request.find("model"), requested_backend = request.find("backend");
-    if (max_loaded_models != 2 || model == request.end() || !model->is_string() || *model == "model-faker" ||
+    if (max_loaded_models != 2 || request.contains("num_ctx") ||
+        model == request.end() || !model->is_string() || *model == "model-faker" ||
         (requested_backend != request.end() && !requested_backend->is_null() && !requested_backend->is_string()))
         return Target::exclusive;
     const auto tag = supported_models.rectify_model_tag(model->get_ref<const std::string&>());
     // The coordinator excludes publication/eviction while classifying. Inspect only
     // immutable record fields, so health/inventory need not wait for catalog resolution.
     for (const auto& record : chat_models) {
-        if (!record || record->tag != tag || record->parallel_target == Target::exclusive) continue;
+        if (!record || record->tag != tag || record->requested_context ||
+            record->parallel_target == Target::exclusive) continue;
         const auto info = supported_models.get_model_info(tag).second;
         const auto caps = model_list::capabilities_of(info, ctx_length);
         const std::string family = info.contains("details") && info["details"].is_object()
@@ -1961,6 +2069,11 @@ struct ChatPreflight {
 std::optional<chat_error> preflight_openai_chat(json& request, ChatPreflight& out) {
     if (!request.is_object()) {
         return chat_error{400, "invalid_request_error", "The request body must be a JSON object.", "", std::nullopt};
+    }
+    try {
+        parse_num_ctx(request);
+    } catch (const ContextRequestError& e) {
+        return chat_error{400, "invalid_request_error", e.what(), "num_ctx", std::nullopt};
     }
     std::string error;
     if (!normalize_chat_reasoning(request, out.effort_param, error)) {
@@ -2710,6 +2823,7 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& protocol_sink,
         sink.on_error({400, "invalid_request_error", message, param, std::nullopt});
     };
     try {
+        const auto requested_context = parse_num_ctx(request);
         // Extract OpenAI-style parameters
         if (!has_value(request, "messages") || !request.at("messages").is_array() || request.at("messages").empty()) {
             bad_request("'messages' is required and must be a non-empty array", "messages");
@@ -2821,7 +2935,7 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& protocol_sink,
         std::optional<std::size_t> pending_last_chat;
         if (target == Target::exclusive) {
             chat = ensure_model_loaded(model, request_backend, &refusal, allow_pull, &refusal_status,
-                                       /*promote_default=*/!report_canonical_tag);
+                                       /*promote_default=*/!report_canonical_tag, requested_context);
             if (chat && report_canonical_tag) {
                 std::lock_guard lock(model_info_mutex);
                 for (std::size_t i = 0; i < chat_models.size(); ++i) {
@@ -3281,6 +3395,8 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& protocol_sink,
             sink.on_end(end);
         }
 
+    } catch (const ContextRequestError& e) {
+        bad_request(e.what(), "num_ctx");
     } catch (const std::exception& e) {
         sink.on_error(exception_error(e));
     }

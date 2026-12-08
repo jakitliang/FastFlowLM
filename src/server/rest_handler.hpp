@@ -175,6 +175,7 @@ private:
         Target parallel_target = Target::exclusive;
         std::string tag;
         json ps_entry;
+        std::optional<int> requested_context;
         int prefill_chunk = -1;
         bool positional_tool_results = false;
         bool active_tool_reasoning = false;
@@ -186,7 +187,7 @@ private:
     ChatModel* ensure_model_loaded(const std::string& model_tag,
                              const std::string& request_backend = "", std::string* refusal = nullptr,
                              bool allow_pull = true, int* refusal_status = nullptr,
-                             bool promote_default = true);
+                             bool promote_default = true, std::optional<int> requested_context = std::nullopt);
     std::string current_chat_tag() const;
     void evict_chat(std::size_t index);
     std::optional<json> generation_model_error(const std::string& model_tag);

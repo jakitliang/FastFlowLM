@@ -101,6 +101,53 @@ def expect_400(status: int, body: Any, param: str | None, where: str, *, path: s
         expect(err.get("param") == param, f"{where}: param {err.get('param')!r}, want {param!r}")
 
 
+@case
+def invalid_num_ctx_is_rejected_before_loading(api: Api) -> None:
+    for value in (None, True, "512", 512.0, 0, -1, 2**31, 2**64, [], {}):
+        for path, param, fields in (
+            ("/v1/chat/completions", "num_ctx", {"num_ctx": value}),
+            ("/api/chat", "options.num_ctx", {"options": {"num_ctx": value}}),
+        ):
+            status, _, reply = call(api, "POST", path, {
+                "model": api.model, "messages": [{"role": "user", "content": "Hello."}],
+                "stream": False, **fields,
+            })
+            expect_400(status, reply, param, f"{path}: {value!r}", path=path)
+
+
+@case
+def context_override_is_reported_and_reverts(api: Api) -> None:
+    if os.environ.get("FLM_TEST_CONTEXT_OVERRIDE") != "1":
+        raise Skip("set FLM_TEST_CONTEXT_OVERRIDE=1 on an isolated server")
+    messages = [{"role": "user", "content": "Say hello."}]
+
+    def chat(path: str, **fields: Any) -> dict:
+        status, _, reply = call(api, "POST", path, {
+            "model": api.model, "messages": messages, "stream": False, "think": False, **fields,
+        }, timeout=api.timeout)
+        expect(status == 200 and "error" not in reply, f"{path}: {status} {reply}")
+        status, _, reply = call(api, "GET", "/api/ps")
+        expect(status == 200, str(reply))
+        return next(model for model in reply["models"] if model["name"] == api.model)
+
+    path = "/v1/chat/completions"
+    initial = chat(path, max_tokens=4)
+    loaded = chat(path, num_ctx=1024, max_tokens=4)
+    expect(loaded["context_length"] == loaded["requested_context_length"] == 1024, str(loaded))
+    loaded = chat("/api/chat", options={"num_ctx": 1, "num_predict": 4})
+    expect(loaded["context_length"] == 512 and loaded["requested_context_length"] == 1, str(loaded))
+    status, _, reply = call(api, "POST", path, {
+        "model": api.model, "messages": messages, "num_ctx": 2**31 - 1,
+    }, timeout=api.timeout)
+    expect_400(status, reply, "num_ctx", "oversized override")
+    status, _, reply = call(api, "GET", "/api/ps")
+    expect(status == 200 and any(model.get("requested_context_length") == 1
+                                 for model in reply["models"] if model["name"] == api.model), str(reply))
+    restored = chat(path, max_tokens=4)
+    expect(restored["context_length"] == initial["context_length"] and
+           "requested_context_length" not in restored, str(restored))
+
+
 def cors_mode(api: Api) -> str:
     """'off', 'local' or 'any', from how the server answers a preflight and a foreign origin.
 
